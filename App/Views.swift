@@ -306,8 +306,7 @@ struct RootView: View {
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.saveFailureMessage)
         .onAppear {
             if !UserDefaults.standard.bool(forKey: "welcomed"), store.recordings.isEmpty { nav.welcomeOpen = true }
-            if BeanStore.dataDir != nil,
-               ProcessInfo.processInfo.environment["BEANPOD_QA_MOCK_TASKS"] == "1" {
+            if BeanPodPaths.isQA, CommandLine.arguments.contains("-qa-mock-tasks") {
                 nav.installQAMockTasks(from: store)
             }
         }

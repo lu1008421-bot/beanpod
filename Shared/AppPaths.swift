@@ -3,6 +3,8 @@ import Foundation
 /// 统一的落盘位置。正式运行时和现有版本完全一致；带 `-data-dir` 的 QA 启动把
 /// 录音、人物、模型、登录状态和日志全部收进独立目录，避免碰到正式库。
 nonisolated enum BeanPodPaths {
+    static let isQA = Bundle.main.bundleIdentifier == "com.andyhu.beanpod.qa"
+
     private static var appSupport: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     }
@@ -42,6 +44,7 @@ nonisolated enum BeanPodPaths {
 
     /// QA 构建可单独指定钥匙串服务名；正式版保持原值。
     static var keychainService: String {
+        if isQA { return "com.andyhu.beanpod.qa" }
         let env = ProcessInfo.processInfo.environment["BEANPOD_KEYCHAIN_SERVICE"] ?? ""
         return env.isEmpty ? "com.andyhu.beanpod" : env
     }

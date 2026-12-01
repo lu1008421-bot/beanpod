@@ -401,7 +401,7 @@ final class BeanStore {
 
     /// 示例数据模式（启动参数 -demo）：用 BeanPod/Demo/Recordings 里的示例录音库，不连蓝牙、不开 MCP、不同步飞书。
     /// 给 README 截图用，不碰真实录音（示例库由 scripts/make-demo-library.py 生成）。
-    nonisolated static let demo = CommandLine.arguments.contains("-demo")
+    nonisolated static let demo = BeanPodPaths.isQA || CommandLine.arguments.contains("-demo")
         || ProcessInfo.processInfo.environment["BEANPOD_DEMO"] == "1"
 
     /// 隔离数据根目录：启动参数 `-data-dir <绝对路径>`（优先）或环境变量 `BEANPOD_DATA_DIR`。
@@ -410,13 +410,21 @@ final class BeanStore {
     /// （只传 `-data-dir` 会照常连录音豆、列出设备录音；只传 `-demo` 会读固定的示例库）。
     nonisolated static let dataDir: URL? = {
         let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "-data-dir"), i + 1 < args.count, !args[i + 1].isEmpty {
-            return URL(fileURLWithPath: args[i + 1], isDirectory: true)
+        let argument = args.firstIndex(of: "-data-dir").flatMap { args.dropFirst($0 + 1).first }
+        let path = argument ?? ProcessInfo.processInfo.environment["BEANPOD_DATA_DIR"]
+        let requested = path.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        guard BeanPodPaths.isQA else { return requested }
+
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let formal = support.appendingPathComponent("BeanPod").resolvingSymlinksInPath().pathComponents
+        if let requested, path?.hasPrefix("/") == true {
+            let resolved = requested.standardizedFileURL.resolvingSymlinksInPath()
+            let candidate = resolved.pathComponents
+            if !candidate.starts(with: formal), !formal.starts(with: candidate) {
+                return resolved
+            }
         }
-        if let env = ProcessInfo.processInfo.environment["BEANPOD_DATA_DIR"], !env.isEmpty {
-            return URL(fileURLWithPath: env, isDirectory: true)
-        }
-        return nil
+        return support.appendingPathComponent("BeanPod QA", isDirectory: true)
     }()
 
     let folder: URL = {
@@ -1320,7 +1328,7 @@ final class BeanStore {
     }
 
     nonisolated private static var qaSaveFailureFlag: URL? {
-        guard Bundle.main.bundleIdentifier == "com.andyhu.beanpod.qa", demo else { return nil }
+        guard BeanPodPaths.isQA else { return nil }
         return dataDir?.appendingPathComponent("FAIL_SAVE")
     }
 
