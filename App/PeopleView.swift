@@ -238,22 +238,48 @@ struct PeopleView: View {
     }
 
     @ViewBuilder private func personDetail(_ p: Person) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-            // 样本、时间线、资料都是从人物库现读的：靠这个计数让增删改之后界面马上重画
-            let _ = store.peopleRevision
-            header(p)
-            if p.status == .pending {
-            pendingActions(p)
-            } else {
-            if !suggestions(for: p).isEmpty { suggestionCard(p) }
-            content(p)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    let _ = store.peopleRevision
+                    header(p).id("person-top")
+                    if p.status == .pending {
+                        pendingActions(p)
+                    } else {
+                        if !suggestions(for: p).isEmpty { suggestionCard(p) }
+                        content(p)
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: 820, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
+            .task(id: p.id) {
+                guard let anchor = nav.pendingPersonAnchor, nav.returnPersonID == nil else { return }
+                if p.status == .pending {
+                    nav.expandedPendingGroups[p.id, default: []].insert(String(anchor.recordingID))
+                }
+                await Task.yield()
+                guard !Task.isCancelled, nav.pendingPersonAnchor == anchor else { return }
+                proxy.scrollTo(anchorTarget(anchor, person: p), anchor: .center)
+                nav.pendingPersonAnchor = nil
             }
-            .padding(20)
-            .frame(maxWidth: 820, alignment: .leading)
-            .frame(maxWidth: .infinity)
         }
+    }
+
+    private func anchorTarget(_ anchor: Navigator.PersonAnchor, person: Person) -> String {
+        if person.status == .pending,
+           pendingGroups(person).contains(where: { $0.recordingID == anchor.recordingID }) {
+            return "pending-rec-\(anchor.recordingID)"
+        }
+        let rows = store.timeline(personID: person.id)
+        if let id = anchor.utteranceID, rows.contains(where: { $0.id == id }) {
+            return "utt-\(id.uuidString)"
+        }
+        if rows.contains(where: { $0.recordingID == anchor.recordingID }) {
+            return "rec-\(anchor.recordingID)"
+        }
+        return "person-top"
     }
 
     private func presetAvatar(_ p: Person, _ n: Int) -> PersonAvatar {
@@ -394,18 +420,47 @@ struct PeopleView: View {
     }
 
     private func pendingActions(_ p: Person) -> some View {
-        // 代表原声：挑最长的一段，按时间排；每段最多听 8 秒
-        let clips = Array(store.samples(personID: p.id)
-            .filter { $0.sourceKind == .recordingSpan && $0.recordingID != nil }
-            .sorted { ($0.endMs - $0.startMs) > ($1.endMs - $1.startMs) }
-            .prefix(3)).sorted { $0.startMs < $1.startMs }
+        let groups = pendingGroups(p)
         let context = store.firstContext(personID: p.id)
         return VStack(alignment: .leading, spacing: 14) {
-            Text("这个声音还没记名字。可以先听几段代表原声再决定。").font(.callout).foregroundStyle(.secondary)
-            if !clips.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("代表原声").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.warm500)
-                    ForEach(clips) { s in clipRow(s) }
+            Text("这个声音还没记名字。按录音分组听几段，确认或排除后再决定。").font(.callout).foregroundStyle(.secondary)
+            if !groups.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("待确认的声音").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.warm500)
+                    ForEach(groups) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Button {
+                                if nav.expandedPendingGroups[p.id, default: []].contains(group.id) {
+                                    nav.expandedPendingGroups[p.id, default: []].remove(group.id)
+                                } else {
+                                    nav.expandedPendingGroups[p.id, default: []].insert(group.id)
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: nav.expandedPendingGroups[p.id, default: []].contains(group.id)
+                                          ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.warm400)
+                                    Text(group.title).font(.callout.weight(.medium)).foregroundStyle(Theme.warm800).lineLimit(1)
+                                    if let date = group.date {
+                                        Text(date.formatted(.dateTime.month().day())).font(.caption).foregroundStyle(Theme.warm400)
+                                    }
+                                    Text("\(group.samples.count) 段").font(.caption).foregroundStyle(Theme.warm500)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 7)
+                                .background(Theme.warm100.opacity(0.65), in: .rect(cornerRadius: Theme.Radius.card))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(group.title)，\(group.samples.count) 段待确认")
+                            if nav.expandedPendingGroups[p.id, default: []].contains(group.id) {
+                                ForEach(group.samples) { sample in
+                                    pendingSampleRow(sample, person: p)
+                                }
+                            }
+                        }
+                        .id(group.recordingID.map { "pending-rec-\($0)" } ?? "pending-imported")
+                    }
                 }
             }
             if let context {
@@ -438,13 +493,34 @@ struct PeopleView: View {
         .padding(16).frame(maxWidth: .infinity, alignment: .leading).panel(radius: Theme.Radius.panel)
     }
 
-    /// 一段代表原声：点一下就地听 8 秒，再点停。
-    private func clipRow(_ s: VoiceSample) -> some View {
+    private func pendingGroups(_ p: Person) -> [PendingSampleGroup] {
+        let samples = store.samples(personID: p.id).filter { $0.sourceKind == .recordingSpan && $0.recordingID != nil }
+        let grouped = Dictionary(grouping: samples, by: \.recordingID)
+        return grouped.map { recordingID, samples in
+            let rec = recordingID.flatMap { id in store.recordings.first(where: { $0.id == id }) }
+            return PendingSampleGroup(
+                id: recordingID.map { String($0) } ?? "imported",
+                recordingID: recordingID,
+                title: rec?.displayTitle ?? String(localized: "导入的声音"),
+                date: rec?.date,
+                samples: samples.sorted { $0.startMs < $1.startMs })
+        }
+        .sorted {
+            switch ($0.date, $1.date) {
+            case let (a?, b?): return a > b
+            case (nil, _?): return false
+            case (_?, nil): return true
+            default: return $0.title < $1.title
+            }
+        }
+    }
+
+    /// 一段待确认声音：就地听 8 秒；确认只影响这一段，拒绝就删掉这一段。
+    private func pendingSampleRow(_ s: VoiceSample, person p: Person) -> some View {
         guard let rid = s.recordingID else { return AnyView(EmptyView()) }
         let start = Double(s.startMs) / 1000
         let end = min(Double(s.endMs) / 1000, start + 8)
         let on = store.isPlaying && store.playingID == rid && (store.activeSpan.map { abs($0.lowerBound - start) < 0.01 } ?? false)
-        let title = store.recordings.first(where: { $0.id == rid })?.displayTitle ?? ""
         return AnyView(
             HStack(spacing: 10) {
                 Button { if on { store.stop() } else { store.playSpan(rid, start...max(start + 0.3, end), loop: false) } } label: {
@@ -454,10 +530,20 @@ struct PeopleView: View {
                         .background(Theme.accent.opacity(0.1), in: .capsule)
                 }
                 .buttonStyle(.plain)
-                Text("\(title) · \(clock(start)) – \(clock(Double(s.endMs) / 1000)) · \(String(format: "%.0f", Double(s.endMs - s.startMs) / 1000)) 秒")
+                Text("\(clock(start)) – \(clock(Double(s.endMs) / 1000)) · \(String(format: "%.0f", Double(s.endMs - s.startMs) / 1000)) 秒")
                     .font(.callout).foregroundStyle(Theme.warm700).lineLimit(1)
                 Spacer(minLength: 0)
+                if s.confirmed {
+                    Text("已确认").font(.caption).foregroundStyle(Theme.warm400)
+                } else {
+                    Button("确认") { store.confirmSample(personID: p.id, sampleID: s.id) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+                Button("不是") { store.deleteSample(personID: p.id, sampleID: s.id) }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.warm500)
             }
+            .padding(.leading, 20)
+            .padding(.vertical, 2)
         )
     }
     
@@ -507,14 +593,21 @@ struct PeopleView: View {
         let rows = store.timeline(personID: p.id)
         if !rows.isEmpty {
             section("对话时间线") {
-                VStack(spacing: 8) {
+                VStack(spacing: 12) {
                     ForEach(groupTimeline(rows)) { group in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(group.date).font(.caption.weight(.semibold)).foregroundStyle(Theme.warm500)
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(group.title).font(.callout.weight(.semibold)).foregroundStyle(Theme.warm800).lineLimit(1)
+                                Text(group.date).font(.caption).foregroundStyle(Theme.warm400)
+                                Spacer(minLength: 0)
+                                Text("\(group.rows.count) 句").font(.caption).foregroundStyle(Theme.warm400)
+                            }
                             ForEach(group.rows) { row in
-                            timelineRow(row, person: p)
+                                timelineRow(row, person: p)
+                                    .id("utt-\(row.id.uuidString)")
                             }
                         }
+                        .id("rec-\(group.recordingID)")
                     }
                 }
             }
@@ -572,15 +665,17 @@ struct PeopleView: View {
                 Image(systemName: "play.circle.fill").font(.system(size: 16)).foregroundStyle(Theme.accent)
             }
             .buttonStyle(.plain).help("从这里听")
-            VStack(alignment: .leading, spacing: 2) {
-                Button { nav.openTranscript(recording: row.recordingID, start: row.start, end: row.end,
-                                            localSpeaker: row.localSpeaker, fromPerson: person.id) } label: {
-                Text(row.title).font(.callout.weight(.medium)).foregroundStyle(Theme.warm900).lineLimit(1)
-                }
-                .buttonStyle(.plain).help("去文字稿看这句")
-                if !row.snippet.isEmpty { Text(row.snippet).font(.callout).foregroundStyle(.secondary).lineLimit(2) }
-            }
+            Text(clock(row.start)).font(.caption.monospacedDigit()).foregroundStyle(Theme.warm500)
+                .frame(width: 44, alignment: .leading)
+            Text(row.snippet.isEmpty ? String(localized: "（这句没有文字）") : row.snippet)
+                .font(.callout).foregroundStyle(.secondary).lineLimit(2)
             Spacer(minLength: 0)
+            Button("看原句") {
+                nav.openTranscript(recording: row.recordingID, start: row.start, end: row.end,
+                                   localSpeaker: row.localSpeaker, fromPerson: person.id, utteranceID: row.id)
+            }
+            .buttonStyle(.link).font(.caption)
+            .help("去文字稿定位这一句")
         }
         .padding(.vertical, 4)
     }
@@ -594,16 +689,16 @@ struct PeopleView: View {
     }
 
     private func groupTimeline(_ rows: [PersonTimelineRow]) -> [PersonTimelineGroup] {
-        let cal = Calendar.current
         var out: [PersonTimelineGroup] = []
         for r in rows {
-            let label: String
-            if let d = r.date {
-                if cal.isDateInToday(d) { label = String(localized: "今天") }
-                else if cal.isDateInYesterday(d) { label = String(localized: "昨天") }
-                else { label = d.formatted(.dateTime.month().day().weekday(.abbreviated)) }
-            } else { label = String(localized: "没有日期") }
-            if out.last?.date == label { out[out.count - 1].rows.append(r) } else { out.append(PersonTimelineGroup(date: label, rows: [r])) }
+            let label = r.date?.formatted(.dateTime.month().day().weekday(.abbreviated))
+                ?? String(localized: "没有日期")
+            if out.last?.recordingID == r.recordingID {
+                out[out.count - 1].rows.append(r)
+            } else {
+                out.append(PersonTimelineGroup(recordingID: r.recordingID, title: r.title,
+                                               date: label, rows: [r]))
+            }
         }
         return out
     }
@@ -830,9 +925,20 @@ private struct RenameField: View {
     }
 }
 
-/// 人物时间线按日期分组的显示用结构。
+/// 人物时间线按录音分组的显示用结构。
 private struct PersonTimelineGroup: Identifiable {
+    let recordingID: UInt32
+    let title: String
     let date: String
     var rows: [PersonTimelineRow]
-    var id: String { date }
+    var id: UInt32 { recordingID }
+}
+
+/// 待确认声音按来源录音分组的显示用结构。
+private struct PendingSampleGroup: Identifiable {
+    let id: String
+    let recordingID: UInt32?
+    let title: String
+    let date: Date?
+    let samples: [VoiceSample]
 }

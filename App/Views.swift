@@ -60,6 +60,13 @@ final class Navigator {
     /// 从人物页跳到文字稿后，「返回」要回到的人和页面。
     var returnRoute: Route?
     var returnPersonID: UUID?
+    /// 从人物页跳走时记下时间线位置；返回时按录音和时间恢复，人物卡被合并也还能找。
+    struct PersonAnchor: Equatable {
+        var recordingID: UInt32
+        var utteranceID: UUID?
+    }
+    var pendingPersonAnchor: PersonAnchor?
+    var expandedPendingGroups: [UUID: Set<String>] = [:]
     
     func open(_ id: UInt32) { route = .all; selection = id }
 
@@ -71,10 +78,11 @@ final class Navigator {
 
     /// 从人物页跳到某条录音的文字稿（切到文字稿页签、滚到并高亮目标句）。
     func openTranscript(recording id: UInt32, start: TimeInterval?, end: TimeInterval? = nil,
-                        localSpeaker: Int? = nil, fromPerson personID: UUID?) {
+                        localSpeaker: Int? = nil, fromPerson personID: UUID?, utteranceID: UUID? = nil) {
         returnRoute = route
         returnPersonID = personID
         pendingTranscriptTarget = TranscriptTarget(recording: id, start: start, end: end, localSpeaker: localSpeaker)
+        pendingPersonAnchor = personID.map { _ in PersonAnchor(recordingID: id, utteranceID: utteranceID) }
         route = .all
         selection = id
     }

@@ -534,6 +534,16 @@ extension BeanStore {
             reloadPeople()
         } catch { peopleError = error.localizedDescription }
     }
+
+    /// 单段确认：只把这一段算作标准声纹，不改变人物卡状态。
+    func confirmSample(personID: UUID, sampleID: UUID) {
+        guard let db = peopleDB else { return }
+        do {
+            try db.confirmSample(id: sampleID, personID: personID)
+            peopleRevision += 1
+            reloadPeople()
+        } catch { peopleError = error.localizedDescription }
+    }
 }
 
 /// 人物时间线的一行：一次发言 + 所在录音 + 原句。

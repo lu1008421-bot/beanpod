@@ -449,6 +449,11 @@ nonisolated final class PeopleDB {
         try update("UPDATE voice_samples SET confirmed=1 WHERE person_id=?;", args: [personID.uuidString])
     }
 
+    /// 只确认一段：待认识卡上用户逐段核对时，不把整张卡一起算进来。
+    func confirmSample(id: UUID, personID: UUID) throws {
+        try update("UPDATE voice_samples SET confirmed=1 WHERE id=? AND person_id=?;", args: [id.uuidString, personID.uuidString])
+    }
+
     func listSamples(personID: UUID) throws -> [VoiceSample] {
         let stmt = try prepare("SELECT id,person_id,source_kind,recording_id,start_ms,end_ms,managed_file,channel,confirmed,model_version,content_hash FROM voice_samples WHERE person_id=? ORDER BY start_ms;", [personID.uuidString])
         defer { sqlite3_finalize(stmt) }
