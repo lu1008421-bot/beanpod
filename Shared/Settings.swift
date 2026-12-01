@@ -70,6 +70,14 @@ final class AppSettings {
             case .on: String(localized: "开启")
             }
         }
+
+        var policyDescription: String {
+            switch self {
+            case .off: String(localized: "新整理的录音不提取待办。")
+            case .explicitOnly: String(localized: "只记录说话人明确答应、且有具体动作对象的承诺。")
+            case .on: String(localized: "提取录音中明确提到的待办。")
+            }
+        }
     }
 
     /// 外部素材（链接导入）的笔记风格。

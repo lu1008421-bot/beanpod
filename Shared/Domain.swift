@@ -587,6 +587,15 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
 
     var isAnalyzed: Bool { summary != nil }
 
+    var hasNoRecognizedSpeech: Bool {
+        downloaded && !isMaterial && isAnalyzed && analyzedBy == "—" && (transcript?.count ?? 0) < 8
+    }
+
+    var hasKnowledgeSummary: Bool {
+        downloaded && !hasNoRecognizedSpeech &&
+            summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
     init(id: UInt32, size: UInt32, date: Date?, duration: TimeInterval, onDevice: Bool = false, inProgress: Bool = false) {
         self.id = id; self.size = size; self.date = date; self.duration = duration
         self.onDevice = onDevice; self.inProgress = inProgress

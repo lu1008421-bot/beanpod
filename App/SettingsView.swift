@@ -5,6 +5,7 @@ import SwiftUI
 /// 而且把「llama-server」这种只有开发者认识的词直接摆在用户面前。
 struct SettingsView: View {
     enum Pane: String { case general, dictation, models, vocabulary, connect }
+    enum ModelSection: String { case transcription, voiceCleanup, analysis, usage }
 
     @Environment(BeanStore.self) private var store
     @AppStorage("settingsPane") private var pane = Pane.general
@@ -28,7 +29,10 @@ struct ModelSettingsLink: View {
     var title = String(localized: "去设置")
 
     var body: some View {
-        Button(title) { SettingsView.open(.models, with: openSettings) }
+        Button(title) {
+            UserDefaults.standard.set(SettingsView.ModelSection.analysis.rawValue, forKey: "settingsModelSection")
+            SettingsView.open(.models, with: openSettings)
+        }
     }
 }
 
@@ -44,19 +48,30 @@ extension SettingsView {
 /// 一页设置的外框：固定宽度，高度跟着内容走，窗口会自己变高变矮。
 /// 每个页签的外框：窗口高度跟着内容走，但不超过屏幕；内容更高时在里面滚动（模型页就比一屏高）。
 private struct PaneFrame<Content: View>: View {
+    var followsModelSection = false
     @ViewBuilder var content: Content
+    @AppStorage("settingsModelSection") private var modelSection = ""
     @State private var contentHeight: CGFloat = 0
 
     /// 留出菜单栏、标题栏、页签和程序坞的位置。
     private var maxHeight: CGFloat { max(360, min((NSScreen.main?.visibleFrame.height ?? 900) - 150, 860)) }
 
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 22) { content }
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 22) { content }
                 .padding(.horizontal, 28).padding(.top, 22).padding(.bottom, 26)
                 .frame(width: 640)
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+            }
+            .task(id: modelSection) {
+                guard followsModelSection, let section = SettingsView.ModelSection(rawValue: modelSection) else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                proxy.scrollTo(section, anchor: .top)
+                modelSection = ""
+            }
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(width: 640, height: contentHeight > 0 ? min(contentHeight, maxHeight) : nil)
@@ -190,7 +205,7 @@ private struct GeneralPane: View {
                 SettingRow(icon: "arrow.down.circle", title: String(localized: "自动从录音豆下载"), detail: String(localized: "录完一条、或者重新连上录音豆时，把还没下载的拉到这台 Mac 上。")) {
                     Toggle("自动从录音豆下载", isOn: $settings.autoDownload).labelsHidden().toggleStyle(.switch)
                 }
-                SettingRow(icon: "wand.and.sparkles", title: String(localized: "自动转写并整理"), detail: String(localized: "下载后直接出文字稿、纪要和待办。")) {
+                SettingRow(icon: "wand.and.sparkles", title: String(localized: "自动转写并整理"), detail: String(localized: "下载后生成文字稿和纪要。") + settings.todoExtractMode.policyDescription) {
                     Toggle("自动转写并整理", isOn: $settings.autoProcess).labelsHidden().toggleStyle(.switch)
                 }
             }
@@ -393,7 +408,7 @@ private struct ModelsPane: View {
         case .apple: true
         case .cloud: settings.asrConfig != nil
         }
-        PaneFrame {
+        PaneFrame(followsModelSection: true) {
             // 设计稿 design/ui/ui_models2.png
             ModelCard(icon: "cpu", title: String(localized: "本机运行环境"), ok: server != nil, status: server != nil ? String(localized: "已就绪") : String(localized: "需要安装")) {
                 line(String(localized: "推理程序 llama.cpp")) {
@@ -460,7 +475,7 @@ private struct ModelsPane: View {
                 if settings.engine != .cloud {
                     Text("本机转得不准的录音，可以在录音页的「⋯」菜单里按需交给云端再转一遍。").font(.callout).foregroundStyle(.secondary)
                 }
-            }
+            }.id(SettingsView.ModelSection.transcription)
 
             ModelCard(icon: "waveform.badge.plus", title: String(localized: "说话人识别（声纹）"),
                       ok: store.speakerModelsReady,
@@ -485,7 +500,7 @@ private struct ModelsPane: View {
                     Text("缺它也能分人；装上后嘈杂、过轻、不可辨的片段会被先滤掉。")
                         .font(.caption).foregroundStyle(.tertiary)
                 }
-            }
+            }.id(SettingsView.ModelSection.voiceCleanup)
 
             Card(title: String(localized: "数字人生笔记"), icon: "book.closed") {
                 VStack(alignment: .leading, spacing: 10) {
@@ -515,8 +530,9 @@ private struct ModelsPane: View {
                         TextField("素材笔记自定义提示词", text: $settings.customMaterialPrompt, axis: .vertical)
                             .textFieldStyle(.roundedBorder).lineLimit(2...5)
                     }
-                    Text("默认关闭待办提取；外部素材始终不抽待办。历史待办不会被清空。")
-                        .font(.caption).foregroundStyle(.tertiary)
+                    Text(settings.todoExtractMode.policyDescription).font(.callout).foregroundStyle(.secondary)
+                    Text("后续整理外部素材时不提取待办。已有待办继续显示。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
 
@@ -625,7 +641,7 @@ private struct ModelsPane: View {
                 }
                 Text("下载断了会从断点接着下；HuggingFace 太慢时自动换国内镜像，下完按 SHA‑256 校验。本机模型不联网；云端纪要质量更高，但文字稿会发给服务商，录音本身不会。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
+            }.id(SettingsView.ModelSection.analysis)
 
             ModelCard(icon: "character.bubble", title: String(localized: "翻译：把外语译成你要的语言"), ok: store.analysisAvailable, status: store.analysisAvailable ? String(localized: "用整理的模型") : String(localized: "还没选模型")) {
                 line(String(localized: "译成")) {
@@ -719,7 +735,7 @@ private struct ModelsPane: View {
                     Button("清空统计") { store.clearUsageLedger() }
                         .disabled(store.usageEntries.isEmpty)
                 }
-            }
+            }.id(SettingsView.ModelSection.usage)
         }
         .sheet(isPresented: $cloudSheet) { CloudServiceSheet() }
         .sheet(isPresented: $asrSheet) { CloudASRSheet() }

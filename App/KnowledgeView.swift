@@ -11,6 +11,9 @@ struct KnowledgeView: View {
     /// 上一个问的是什么，显示在回答上面。
     @State private var asked = ""
 
+    private var summarized: [Recording] { store.knowledgeRecordings.filter(\.hasKnowledgeSummary) }
+    private var noSpeech: [Recording] { store.knowledgeRecordings.filter(\.hasNoRecognizedSpeech) }
+
     private var searching: Bool { !query.isEmpty || !filter.isEmpty }
 
     /// 几个现成的问题：按这个人自己的录音来出，点一下就问。
@@ -31,7 +34,7 @@ struct KnowledgeView: View {
             VStack(alignment: .leading, spacing: 18) {
                 askBox
 
-                if store.recordings.contains(where: \.isAnalyzed) {
+                if !summarized.isEmpty || searching {
                     // 找东西的两条路：按条件收窄，或者点一个话题
                     VStack(alignment: .leading, spacing: 10) {
                         searchFilters
@@ -49,13 +52,26 @@ struct KnowledgeView: View {
                                            description: Text("录音转写整理之后会自动进到这里，不用手动添加。到时候直接问就行。"))
                         .padding(.top, 40)
                 }
+                if !searching, !noSpeech.isEmpty {
+                    DisclosureGroup("未识别到说话内容（\(noSpeech.count) 条）") {
+                        ForEach(noSpeech) { recording in
+                            Button {
+                                nav.open(recording.id)
+                            } label: {
+                                Label(recording.displayTitle, systemImage: "waveform")
+                            }
+                            .buttonStyle(.link)
+                            .help("打开录音详情")
+                        }
+                    }
+                }
             }
             .padding(20)
             .frame(maxWidth: 860, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
         .navigationTitle("知识库")
-        .navigationSubtitle(store.recordings.contains(where: \.isAnalyzed) ? "来自 \(store.recordings.filter(\.isAnalyzed).count) 条录音" : "")
+        .navigationSubtitle(summarized.isEmpty ? "" : "来自 \(summarized.count) 条录音和素材")
         .searchable(text: $query, prompt: "找原话：搜标题、要点和文字稿")
         .toolbar {
             Button("导出 Markdown", systemImage: "square.and.arrow.up") { store.exportMarkdown(store.recordings.filter(\.isAnalyzed)) }
@@ -177,8 +193,8 @@ struct KnowledgeView: View {
         Text("最近整理好的").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.top, 6)
         // 三张一排的摘要卡
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12, alignment: .top)], spacing: 12) {
-            ForEach(store.recordings.filter(\.isAnalyzed).prefix(9)) { r in
-                Button { nav.open(r.id) } label: {
+            ForEach(summarized.prefix(9)) { r in
+                Button { nav.reveal(r.id, isMaterial: r.isMaterial) } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 7) {
                             Image(systemName: (r.scene ?? .other).icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)
@@ -200,7 +216,7 @@ struct KnowledgeView: View {
     /// 一条录音一张卡：标题、时间、摘要；搜索时再带上命中的那几句原话。
     private func recordingCard(_ r: Recording, snippets: [BeanStore.SearchHit]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button { nav.open(r.id) } label: {
+            Button { nav.reveal(r.id, isMaterial: r.isMaterial) } label: {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: (r.scene ?? .other).icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)
                         .frame(width: 30, height: 30).background(Theme.accent.opacity(0.14), in: .rect(cornerRadius: Theme.Radius.card))
