@@ -134,7 +134,13 @@ final class BeanStore {
     #endif
 
     // 录音
-    var recordings: [Recording] = [] { didSet { refreshPeopleVisibilityCache() } }
+    @ObservationIgnored var personTimelineCache: [UUID: [PersonTimelineRow]] = [:]
+    var recordings: [Recording] = [] {
+        didSet {
+            personTimelineCache.removeAll(keepingCapacity: true)
+            refreshPeopleVisibilityCache()
+        }
+    }
     /// 自己录的（不含从链接导入的素材）。录音页、总览只看这些；素材只在素材库里
     var ownRecordings: [Recording] { recordings.filter { !$0.isMaterial && !$0.isDictation } }
     /// 语音输入记下的（侧栏「语音输入」）。
@@ -180,7 +186,12 @@ final class BeanStore {
     var speakerModelsReady = false
     #endif
     /// 人物库有增删改时加一，界面据此刷新样本数、时间线和资料。
-    var peopleRevision = 0 { didSet { refreshPeopleVisibilityCache() } }
+    var peopleRevision = 0 {
+        didSet {
+            personTimelineCache.removeAll(keepingCapacity: true)
+            refreshPeopleVisibilityCache()
+        }
+    }
     var modelDownload: Double? { asrJob?.fraction }
     var llmDownload: Double? { llmJob?.fraction }
     /// 正在保存或下载画面的素材（VideoKeep.swift）。

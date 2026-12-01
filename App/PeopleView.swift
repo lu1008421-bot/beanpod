@@ -593,7 +593,7 @@ struct PeopleView: View {
         let rows = store.timeline(personID: p.id)
         if !rows.isEmpty {
             section("对话时间线") {
-                VStack(spacing: 12) {
+                LazyVStack(spacing: 12) {
                     ForEach(groupTimeline(rows)) { group in
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {

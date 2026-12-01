@@ -466,25 +466,31 @@ extension BeanStore {
 
     /// 某个人物的对话时间线（发言归属 + 录音标题/日期 + 原句）。
     func timeline(personID: UUID) -> [PersonTimelineRow] {
-        guard let db = peopleDB else { return [] }
-        let utts = (try? db.listUtterancesForPerson(personID: personID)) ?? []
-        let recByID = Dictionary(uniqueKeysWithValues: recordings.filter { !$0.peopleExcluded }.map { ($0.id, $0) })
-        return utts.compactMap { u in
+        let _ = peopleRevision
+        let library = recordings
+        if let cached = personTimelineCache[personID] { return cached }
+        guard let db = peopleDB, let utts = try? db.listUtterancesForPerson(personID: personID) else { return [] }
+        let relevantIDs = Set(utts.map(\.recordingID))
+        let recByID = Dictionary(uniqueKeysWithValues: library.lazy
+            .filter { !$0.peopleExcluded && relevantIDs.contains($0.id) }
+            .map { ($0.id, $0) })
+        var indexes: [UInt32: TimelineSubtitleIndex] = [:]
+        let rows: [PersonTimelineRow] = utts.compactMap { u in
             guard let rec = recByID[u.recordingID] else { return nil }
-            // 只取同一位本地说话人、与归属区间相交且有转写文字的句子（0 字噪声段不进时间线）。
-            let segs = rec.segments.filter { seg in
-                guard seg.speaker == u.localSpeaker else { return false }
-                let s = seg.start * 1000
-                let e = (seg.end ?? seg.start + 0.3) * 1000
-                return s < Double(u.endMs) && e > Double(u.startMs) - 50
-                    && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if indexes[u.recordingID] == nil {
+                indexes[u.recordingID] = TimelineSubtitleIndex(rec.segments)
             }
+            let segs = indexes[u.recordingID]?.overlapping(
+                speaker: u.localSpeaker, startMs: u.startMs, endMs: u.endMs
+            ) ?? []
             guard !segs.isEmpty else { return nil }
             let snippet = segs.map { $0.clean ?? $0.text }.joined(separator: " ")
             return PersonTimelineRow(id: u.id, recordingID: u.recordingID, title: rec.displayTitle,
                                      date: rec.date, snippet: snippet, start: segs.first?.start ?? Double(u.startMs) / 1000,
                                      end: segs.last?.end ?? Double(u.endMs) / 1000, localSpeaker: u.localSpeaker)
         }
+        personTimelineCache[personID] = rows
+        return rows
     }
 
     #if os(macOS)
