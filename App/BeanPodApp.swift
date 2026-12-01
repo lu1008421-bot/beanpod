@@ -35,6 +35,7 @@ struct BeanPodApp: App {
             }
         }
         .defaultSize(width: 1180, height: 760)
+        .defaultLaunchBehavior(BeanPodPaths.isQA ? .presented : .automatic)
         .commands {
             CommandGroup(replacing: .help) {
                 Button("上手引导") { nav.welcomeOpen = true }

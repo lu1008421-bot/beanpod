@@ -3654,7 +3654,7 @@ final class ClipboardWatch {
 
     /// 豆仓回到前台、或者每隔几秒在前台时看一眼。只在剪贴板变了的时候才读。
     func check(_ store: BeanStore) {
-        guard store.settings.watchClipboard else { offer = nil; return }
+        guard !BeanPodPaths.isQA, store.settings.watchClipboard else { offer = nil; return }
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChange else { return }
         lastChange = pb.changeCount
