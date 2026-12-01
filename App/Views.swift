@@ -1529,6 +1529,7 @@ struct RecordingDetail: View {
     @Environment(Navigator.self) private var nav
     let recording: Recording
     @State private var title = ""
+    @State private var showingFullTitle = false
     @State private var tab = 0
     /// 从人物页跳过来时要高亮的句子。
     @State private var targetStart: TimeInterval?
@@ -1679,21 +1680,39 @@ struct RecordingDetail: View {
                 Spacer(minLength: 8)
                 tools
             }
-            HStack(alignment: .center, spacing: 16) {
-                // 标题长的时候折成两行，不被右边的页签挤掉
+            HStack(alignment: .center, spacing: 8) {
                 TextField("标题", text: $title, prompt: Text(recording.displayTitle), axis: .vertical)
                     .lineLimit(1...2)
                     .textFieldStyle(.plain).font(.system(size: 24, weight: .bold)).foregroundStyle(Theme.warm900)
                     .onSubmit { store.rename(recording.id, to: title) }
                     .disabled(!recording.downloaded)
-                if recording.downloaded, recording.transcript != nil {
-                    PaneSwitch(selection: $tab, titles: [String(localized: "纪要"), String(localized: "文字稿"), String(localized: "改写")])
+                if recording.displayTitle.count > 28 {
+                    Button("查看标题", systemImage: "text.alignleft") { showingFullTitle = true }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.bordered)
+                        .help("查看完整标题")
+                        .popover(isPresented: $showingFullTitle) {
+                            ScrollView {
+                                Text(recording.displayTitle).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(16)
+                            }
+                            .frame(width: 360, height: 160)
+                        }
                 }
+                if !narrowTools { detailTabs }
             }
+            if narrowTools { detailTabs }
             if recording.downloaded { TagBar(recording: recording) }
         }
         .padding(24)
         .background(Theme.surface.opacity(0.9))
+    }
+
+    @ViewBuilder private var detailTabs: some View {
+        if recording.downloaded, recording.transcript != nil {
+            PaneSwitch(selection: $tab, titles: [String(localized: "纪要"), String(localized: "文字稿"), String(localized: "改写")])
+        }
     }
 
     /// 右上角一排：重新整理、导出、星标、AI 起标题、更多、删除。

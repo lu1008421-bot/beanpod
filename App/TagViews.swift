@@ -9,11 +9,35 @@ struct SidebarTags: View {
     @State private var renaming: String?
     @State private var newName = ""
     @State private var deleting: String?
+    @State private var nearTagSource: String?
+    @State private var mergeTarget: String?
+    @State private var ignoredSimilarities: Set<String> = []
+
+    private func similarTags(to source: String) -> [String] {
+        let key = tagComparisonKey(source)
+        return store.allTags.map(\.tag).filter { $0 != source && tagComparisonKey($0) == key }
+    }
 
     var body: some View {
         let tags = store.allTags
+        let groups = Dictionary(grouping: tags.map(\.tag), by: tagComparisonKey)
+        let similar = tags.first { tag in
+            let key = tagComparisonKey(tag.tag)
+            return (groups[key]?.count ?? 0) > 1 && !ignoredSimilarities.contains(key)
+        }
         VStack(alignment: .leading, spacing: 6) {
             Text("标签").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.warm500).padding(.horizontal, 12)
+            if let similar {
+                HStack(spacing: 8) {
+                    Button("查看近似标签") { nearTagSource = similar.tag }
+                        .buttonStyle(.link)
+                        .help("比较拼写近似的标签")
+                    Button("忽略") { ignoredSimilarities.insert(tagComparisonKey(similar.tag)) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                .padding(.horizontal, 12)
+            }
             if tags.isEmpty {
                 Text("整理过的录音会自动打上标签，也可以在录音页自己加。")
                     .font(.system(size: 11)).foregroundStyle(Theme.warm400).lineLimit(2).padding(.horizontal, 12)
@@ -39,6 +63,9 @@ struct SidebarTags: View {
                         .accessibilityLabel("标签 \(t.tag)，\(t.count) 条")
                         .contextMenu {
                             Button("改名…") { newName = t.tag; renaming = t.tag }
+                            if (groups[tagComparisonKey(t.tag)]?.count ?? 0) > 1 {
+                                Button("合并近似标签…") { nearTagSource = t.tag }
+                            }
                             Button("从所有录音去掉…", role: .destructive) { deleting = t.tag }
                         }
                     }
@@ -50,13 +77,47 @@ struct SidebarTags: View {
             Button("取消", role: .cancel) { renaming = nil }
             Button("改名") {
                 if let old = renaming {
-                    store.renameTag(old, to: newName)
-                    if nav.route == .tag(old) { nav.route = .tag(BeanStore.cleanTag(newName)) }
+                    let name = BeanStore.cleanTag(newName)
+                    if !name.isEmpty, name != old {
+                        store.renameTag(old, to: name)
+                        if nav.route == .tag(old) { nav.route = .tag(name) }
+                    }
                 }
                 renaming = nil
             }
         } message: {
             Text("用到这个标签的录音会一起改。改成已有的标签名，就是把两个合在一起。")
+        }
+        .sheet(isPresented: Binding(get: { nearTagSource != nil }, set: {
+            if !$0 { nearTagSource = nil; mergeTarget = nil }
+        })) {
+            if let source = nearTagSource {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("合并近似标签").font(.headline)
+                    Text("把「\(source)」的录音和素材改用你选中的标签。")
+                        .foregroundStyle(.secondary)
+                    Picker("保留标签", selection: $mergeTarget) {
+                        Text("请选择").tag(nil as String?)
+                        ForEach(similarTags(to: source), id: \.self) { tag in
+                            Text(tag).tag(Optional(tag))
+                        }
+                    }
+                    HStack {
+                        Spacer()
+                        Button("取消", role: .cancel) { nearTagSource = nil; mergeTarget = nil }
+                        Button("确认合并") {
+                            guard let target = mergeTarget, similarTags(to: source).contains(target) else { return }
+                            store.renameTag(source, to: target)
+                            if nav.route == .tag(source) { nav.route = .tag(target) }
+                            nearTagSource = nil
+                            mergeTarget = nil
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(mergeTarget == nil)
+                    }
+                }
+                .padding(20).frame(width: 420)
+            }
         }
         .confirmationDialog("从所有录音上去掉标签「\(deleting ?? "")」？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("去掉", role: .destructive) {
@@ -150,8 +211,12 @@ struct TagEditor: View {
         let have = Set(current)
         let all = store.allTags.filter { !have.contains($0.tag) }
         guard !query.isEmpty else { return Array(all.prefix(6)) }
-        let starts = all.filter { $0.tag.hasPrefix(query) }
-        let contains = all.filter { !$0.tag.hasPrefix(query) && $0.tag.contains(query) }
+        let key = tagComparisonKey(query)
+        let starts = all.filter { tagComparisonKey($0.tag).hasPrefix(key) }
+        let contains = all.filter {
+            let candidate = tagComparisonKey($0.tag)
+            return !candidate.hasPrefix(key) && candidate.contains(key)
+        }
         return Array((starts + contains).prefix(6))
     }
 
@@ -220,4 +285,12 @@ struct TagEditor: View {
         store.addTag(recording.id, name)
         text = ""
     }
+}
+
+
+private func tagComparisonKey(_ tag: String) -> String {
+    tag.precomposedStringWithCanonicalMapping
+        .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        .split(whereSeparator: \.isWhitespace)
+        .joined(separator: " ")
 }
