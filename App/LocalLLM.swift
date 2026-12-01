@@ -11,8 +11,7 @@ actor LocalLLM {
     static let downloadSize = 2_497_280_256.0
 
     nonisolated static var folder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("BeanPod/Models/qwen3-4b", isDirectory: true)
+        BeanPodPaths.modelRoot.appendingPathComponent("qwen3-4b", isDirectory: true)
     }
 
     /// 这个文件夹里随便放一个 GGUF 格式的对话模型就行，不要求文件名。

@@ -12,8 +12,7 @@ actor QwenASR {
     static let displayName = "Qwen3‑ASR 0.6B"
 
     nonisolated static var modelFolder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("BeanPod/Models/qwen3-asr-0.6b", isDirectory: true)
+        BeanPodPaths.modelRoot.appendingPathComponent("qwen3-asr-0.6b", isDirectory: true)
     }
 
     nonisolated static func locateServer(custom: String) -> URL? {

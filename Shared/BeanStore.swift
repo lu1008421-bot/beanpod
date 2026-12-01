@@ -1494,7 +1494,7 @@ final class BeanStore {
     private static let logByteLimit = 5 * 1024 * 1024
     @ObservationIgnored private let logFile: FileHandle? = {
         let fm = FileManager.default
-        let directory = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs")
+        let directory = BeanPodPaths.logRoot
         let url = directory.appendingPathComponent(BeanStore.demo ? "BeanPod-Demo.log" : "BeanPod.log")
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)

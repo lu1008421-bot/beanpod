@@ -643,8 +643,7 @@ struct LinkImportSheet: View {
 extension BeanStore {
     /// 每个平台的登录状态存一个文件，只在这台 Mac 上，只有自己能读。
     nonisolated static func cookieFile(_ platform: String) -> URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("BeanPod/Logins", isDirectory: true)
+        let dir = BeanPodPaths.loginRoot
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let safe = platform.replacingOccurrences(of: " ", with: "")
         return dir.appendingPathComponent("\(safe).cookies.txt")

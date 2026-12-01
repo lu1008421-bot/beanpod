@@ -20,8 +20,7 @@ actor SpeakerEngine {
     static let embeddingERes2NetName = "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 
     nonisolated static var modelFolder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("BeanPod/Models/speaker", isDirectory: true)
+        BeanPodPaths.modelRoot.appendingPathComponent("speaker", isDirectory: true)
     }
 
     // MARK: - 纯值类型（Sendable，跨隔离边界安全）

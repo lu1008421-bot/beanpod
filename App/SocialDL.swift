@@ -100,8 +100,7 @@ nonisolated enum SocialDL {
     static let packages = ["curl_cffi", "httpx[http2]"]
 
     static var home: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("BeanPod/social-dl", isDirectory: true)
+        BeanPodPaths.toolRoot
     }
     static var python: URL { home.appendingPathComponent("venv/bin/python") }
     static var marker: URL { home.appendingPathComponent("venv/.beanpod-ready") }
