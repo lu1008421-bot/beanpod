@@ -330,6 +330,12 @@ struct RootView: View {
             if BeanPodPaths.isQA, CommandLine.arguments.contains("-qa-mock-tasks") {
                 nav.installQAMockTasks(from: store)
             }
+            if BeanPodPaths.isQA, CommandLine.arguments.contains("-qa-device-recording"),
+               !store.recordings.contains(where: { $0.id == UInt32.max }) {
+                var recording = Recording(id: UInt32.max, size: 48_000, date: .now, duration: 6, onDevice: true)
+                recording.title = "QA Device Only"
+                store.recordings.insert(recording, at: 0)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NotificationRouter.open)) { note in
             if let id = note.object as? UInt32 { nav.stageOpen = false; nav.open(id) }

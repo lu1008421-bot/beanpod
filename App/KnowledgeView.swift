@@ -146,7 +146,7 @@ struct KnowledgeView: View {
                                 FlowLayout(spacing: 6) {
                                     ForEach(Array(store.answerSources.enumerated()), id: \.offset) { n, id in
                                         if let r = store.recordings.first(where: { $0.id == id }) {
-                                            Button { nav.open(id) } label: {
+                                            Button { nav.reveal(id, isMaterial: r.isMaterial) } label: {
                                                 // 前面的编号对应回答里的 [1] [2]
                                                 (Text("\(n + 1)  ").foregroundStyle(Theme.accent).fontWeight(.semibold) + Text(r.displayTitle)).font(.callout).lineLimit(1)
                                                     .padding(.horizontal, 10).padding(.vertical, 5)
@@ -235,7 +235,7 @@ struct KnowledgeView: View {
             .buttonStyle(.plain)
             ForEach(snippets.prefix(3)) { hit in
                 Button {
-                    nav.open(hit.recordingID)
+                    nav.reveal(hit.recordingID, isMaterial: r.isMaterial)
                     if let t = hit.time { store.play(hit.recordingID, at: t) }
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {

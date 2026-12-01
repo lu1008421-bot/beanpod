@@ -146,7 +146,9 @@ final class BeanStore {
     /// 语音输入记下的（侧栏「语音输入」）。
     var dictations: [Recording] { recordings.filter(\.isDictation) }
     /// 知识库和 AI 助手查询用的：默认不含语音输入。
-    var knowledgeRecordings: [Recording] { settings.dictationInKnowledge ? recordings : recordings.filter { !$0.isDictation } }
+    var knowledgeRecordings: [Recording] {
+        recordings.filter { $0.downloaded && (settings.dictationInKnowledge || !$0.isDictation) }
+    }
     var loadingList = false
     var pull: PullProgress?
     /// BLE 切片解析/解密在专用串行队列上做，主线程只收合并后的字节与节流的进度。
