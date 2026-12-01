@@ -6,7 +6,7 @@ import Foundation
 /// - 转写：进度过了 8% 就按「已用时 ÷ 进度」往后推；刚开始时按这台 Mac 以前的速度（每秒能转几秒音频）估。
 /// - 整理纪要：模型不报进度，按以前整理一条平均用多久估。
 /// - 排队的：前面的都做完才轮到它，所以「多久后开始」是前面所有剩余时间加起来。
-/// 速度和平均用时每做完一条就更新一次（指数平均），存在 UserDefaults 里，越用越准。
+/// 成功样本按阶段与执行路线记录，排队与失败不纳入估时。
 extension BeanStore {
     struct ETA: Identifiable, Equatable {
         let id: UInt32
@@ -24,25 +24,35 @@ extension BeanStore {
         /// 模型等待超过历史均值 2 倍或 90 秒时提示；终稿停在 85% 也算。排队不计。
         var waitingTooLong: Bool {
             guard stage != .queued else { return false }
-            let baseline = UserDefaults.standard.double(forKey: "etaAnalysisSeconds")
+            let baseline = max(
+                UserDefaults.standard.double(forKey: "taskTiming.analysis.local.seconds"),
+                UserDefaults.standard.double(forKey: "taskTiming.analysis.cloud.seconds")
+            )
             return WaitGate.tooLong(progressAge: progressAge, baseline: baseline)
         }
     }
 
     /// 每秒能转写几秒音频（本机模型通常十几倍速）。没测过时先按 8 倍估。
-    var asrSpeed: Double { let v = UserDefaults.standard.double(forKey: "etaASRSpeed"); return v > 0 ? v : 8 }
+    var asrSpeed: Double {
+        let route = settings.engine == .qwen && !asrAvailable ? "apple" : settings.engine.rawValue
+        let learned = UserDefaults.standard.double(forKey: "taskTiming.transcript.\(route).audioPerSecond")
+        return learned > 0 ? learned : 8
+    }
     /// 整理一条纪要平均几秒。没测过时先按 25 秒估。
-    var analysisSeconds: Double { let v = UserDefaults.standard.double(forKey: "etaAnalysisSeconds"); return v > 0 ? v : 25 }
+    var analysisSeconds: Double {
+        let route = settings.analysisMode == .local || (settings.analysisMode == .auto && cloudConfig == nil)
+            ? "local" : "cloud"
+        let learned = UserDefaults.standard.double(forKey: "taskTiming.analysis.\(route).seconds")
+        return learned > 0 ? learned : 25
+    }
 
-    /// stages 变了：记下每一步开始的时间；一步做完时用实际耗时更新速度。
+    /// stages 变了：记下每一步开始的时间。
     func trackStages(from old: [UInt32: Stage]) {
         let now = Date.now
         for (id, new) in stages {
             let prev = old[id]
             let kindChanged = StageTiming.isNewStage(oldKind: prev?.kind, newKind: new.kind)
             if kindChanged {
-                // 阶段切换：上一阶段按完整经过时间学习一次，再重置阶段开始时间。
-                if let prev, let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
                 stageSince[id] = now
             } else if StageTiming.shouldRefreshWaitClock(oldKind: prev?.kind, oldProgress: prev?.progressValue,
                                                          newKind: new.kind, newProgress: new.progressValue) {
@@ -52,29 +62,30 @@ extension BeanStore {
             }
             stageProgressAt[id] = now
         }
-        for (id, prev) in old where stages[id] == nil {
-            if let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
+        for id in old.keys where stages[id] == nil {
             stageSince[id] = nil
             stageProgressAt[id] = nil
         }
         if stages.isEmpty { batchSince = nil } else if batchSince == nil { batchSince = now }
     }
 
-    private func learn(_ stage: Stage, id: UInt32, took: TimeInterval) {
-        guard took > 1, let r = recordings.first(where: { $0.id == id }) else { return }
-        let d = UserDefaults.standard
-        switch stage {
-        case .transcribing, .diarizing:
-            // 转失败了（没有文字稿）不算
-            guard !r.segments.isEmpty, r.duration > 5 else { return }
-            let speed = r.duration / took
-            d.set(d.double(forKey: "etaASRSpeed") > 0 ? asrSpeed * 0.6 + speed * 0.4 : speed, forKey: "etaASRSpeed")
-        case .analyzing, .extractingPeople:
-            guard r.isAnalyzed else { return }
-            d.set(d.double(forKey: "etaAnalysisSeconds") > 0 ? analysisSeconds * 0.6 + took * 0.4 : took, forKey: "etaAnalysisSeconds")
-        case .queued, .polishing:
-            break
+    /// 只从明确成功的阶段入口调用。保留脱敏的样本数、平均耗时及单位音频速度。
+    func recordSuccessfulTiming(_ route: String, started: Date?, audioDuration: TimeInterval? = nil) {
+        guard !Task.isCancelled, let started else { return }
+        let seconds = Date.now.timeIntervalSince(started)
+        guard seconds > 0 else { return }
+        let defaults = UserDefaults.standard
+        let prefix = "taskTiming." + route
+        let count = defaults.integer(forKey: prefix + ".count")
+        func update(_ value: Double, key: String) {
+            let old = defaults.double(forKey: key)
+            defaults.set(old > 0 ? old * 0.6 + value * 0.4 : value, forKey: key)
         }
+        update(seconds, key: prefix + ".seconds")
+        if let duration = audioDuration, duration > 5 {
+            update(duration / seconds, key: prefix + ".audioPerSecond")
+        }
+        defaults.set(count + 1, forKey: prefix + ".count")
     }
 
     /// 还要转写的话要多久（按以前的速度）

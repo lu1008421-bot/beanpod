@@ -120,6 +120,7 @@ extension BeanStore {
         let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar, profile: profile)
         await SpeakerEngine.shared.reset()
         // 先完成分人，再等待首个转写片段。
+        recordSuccessfulTiming("speaker.pyannote", started: stageSince[id])
         stages[id] = .diarizing(1)
         stages[id] = .transcribing(nil)
 

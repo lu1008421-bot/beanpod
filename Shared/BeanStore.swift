@@ -388,6 +388,7 @@ final class BeanStore {
     private struct PullJob {
         let id: UInt32
         var expected: Int
+        let started = Date.now
         var decryptor: FileDecryptor?
         var encrypted = false
         var data = Data()
@@ -539,8 +540,8 @@ final class BeanStore {
     func dropFromDownloads(_ id: UInt32) {
         queue.removeAll { $0 == id }
         if job?.id == id {
-            failPull(id, nil)
             ble.send(Command.stopTransfer())
+            failPull(id, nil)
         }
     }
     /// 这条录音是不是在排队等下载（蓝牙的队列，或者这一次快传里还没轮到的）。
@@ -1176,7 +1177,10 @@ final class BeanStore {
             return
         }
         let marks = j.marks
-        Task { [weak self] in await self?.storeAudioAsync(id: j.id, data: j.data, sliceMarks: marks) }
+        Task { [weak self] in
+            guard let self, await self.storeAudioAsync(id: j.id, data: j.data, sliceMarks: marks) else { return }
+            self.recordSuccessfulTiming("transfer.ble", started: j.started)
+        }
     }
 
     /// 异步落盘版：OggOpus 封装与 Opus 解码在后台串行执行，主 actor 只做结果回填。

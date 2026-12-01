@@ -341,6 +341,12 @@ extension BeanStore {
                 }
                 stages[id] = .transcribing(1)
                 guard let i = index(id) else { return }
+                let route: String = switch decision {
+                case .cloud: "cloud"
+                case .qwen: bySpeaker ? "qwen.speakers" : "qwen"
+                default: "apple"
+                }
+                recordSuccessfulTiming("transcript." + route, started: stageSince[id], audioDuration: rec.duration)
                 var fresh = segments.map { Segment(start: $0.start, text: applyVocabulary($0.text), speaker: $0.speaker, end: $0.end) }
                 #if os(macOS)
                 // 路径 B：文字稿不是按说话人切的（云端转写、系统识别），本地有 WAV 就分人后按时间对齐
@@ -420,7 +426,7 @@ extension BeanStore {
                     + "\n\n【录音时用户特意标记为重点的句子，整理纪要时务必保留并优先体现】\n"
                     + flagged.map { "- " + $0 }.joined(separator: "\n")
                 stages[id] = .analyzing(0.85)   // 分块摘要完成，进入终稿合成
-                result = try await withLLM(task: .analyzeFinal, tier: .primary, recordingID: id) { config in
+                let outcome = try await withLLM(task: .analyzeFinal, tier: .primary, recordingID: id) { config in
                     let res = try await Analyzer.synthesizeDetailed(
                         material: material,
                         duration: duration,
@@ -433,8 +439,10 @@ extension BeanStore {
                         todoMode: params.todoMode,
                         customPrompt: params.custom
                     )
-                    return (res.analysis, res.usage)
+                    return ((res.analysis, config.builtIn), res.usage)
                 }
+                result = outcome.0
+                recordSuccessfulTiming("analysis." + (outcome.1 ? "local" : "cloud"), started: stageSince[id])
             } catch {
                 problem = Problem(title: String(localized: "「\(rec.displayTitle)」没出完整纪要"), detail: String(localized: "分析模型这次没接通，先按关键词粗略分了类。\n原因：\(error.localizedDescription)\n检查一下设置里的分析模型，然后在这条录音上点「重新整理纪要」。"), action: .settings)
                 result = Analyzer.fallback(transcript: spoken, duration: rec.duration, fixedScene: fixed,
