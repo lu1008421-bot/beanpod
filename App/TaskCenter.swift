@@ -56,10 +56,13 @@ extension BeanStore {
         var out: [ActiveTask] = []
 
         if let pull, let rec = recordings.first(where: { $0.id == pull.id }) {
-            out.append(ActiveTask(id: "ble-\(rec.id)", kind: .bluetooth, title: rec.displayTitle,
-                                  phase: String(localized: "蓝牙下载 \(Int(pull.fraction * 100))%"),
+            let isWiFi = wifi != nil
+            let percent = Int(pull.fraction * 100)
+            let phase = isWiFi ? String(localized: "Wi‑Fi 下载 \(percent)%") : String(localized: "蓝牙下载 \(percent)%")
+            out.append(ActiveTask(id: "download-\(rec.id)", kind: isWiFi ? .wifi : .bluetooth,
+                                  title: rec.displayTitle, phase: phase,
                                   fraction: pull.fraction, recordingID: rec.id,
-                                  isMaterial: rec.isMaterial, status: .running, canCancel: true))
+                                  isMaterial: rec.isMaterial, status: .running, canCancel: !isWiFi))
         }
         for id in queue where id != pull?.id {
             guard let rec = recordings.first(where: { $0.id == id }) else { continue }
@@ -72,27 +75,26 @@ extension BeanStore {
             out.append(ActiveTask(id: "wifi", kind: .wifi,
                                   title: String(localized: "Wi‑Fi 快传 \(w.total) 条录音"),
                                   phase: w.text,
-                                  fraction: w.total > 0 ? Double(w.index) / Double(w.total) : nil,
-                                  status: .running))
+                                  status: .running, waitingSince: w.started))
         }
         for job in linkJobs {
             out.append(ActiveTask(id: "link-\(job.id)", kind: .link,
                                   title: job.title ?? job.url, phase: job.phase,
                                   fraction: job.progress, status: job.working ? .running : .waiting,
                                   canCancel: !job.working,
-                                  linkURL: job.url, linkJobID: job.id))
+                                  linkURL: job.url, linkJobID: job.id, waitingSince: job.started))
         }
         for job in importJobs {
             out.append(ActiveTask(id: "import-\(job.id)", kind: .fileImport, title: job.name,
                                   phase: job.phase, fraction: job.progress,
-                                  status: .running, fileURL: job.url))
+                                  status: .running, fileURL: job.url, waitingSince: job.started))
         }
         for id in stages.keys.sorted() {
             guard let stage = stages[id], let rec = recordings.first(where: { $0.id == id }) else { continue }
             out.append(ActiveTask(id: "stage-\(id)", kind: .processing, title: rec.displayTitle,
                                   phase: stage.label, fraction: stage.progressValue,
                                   recordingID: id, isMaterial: rec.isMaterial,
-                                  status: stage == .queued ? .waiting : .running))
+                                  status: stage == .queued ? .waiting : .running, waitingSince: stageSince[id]))
         }
         for id in videoWorking.sorted() {
             guard let rec = recordings.first(where: { $0.id == id }) else { continue }
@@ -129,7 +131,7 @@ struct TaskSummaryChip: View {
         if !list.isEmpty || !store.taskFailures.isEmpty {
             Button {
                 if store.taskFailures.isEmpty, list.count == 1, let t = list.first, let id = t.recordingID {
-                    nav.reveal(id, isMaterial: t.isMaterial)
+                    nav.openTaskRecording(id)
                 } else {
                     nav.taskCenterOpen = true
                 }
@@ -278,7 +280,7 @@ struct TaskCenterView: View {
                 }
             }
             Spacer(minLength: 8)
-            if task.canCancel { Button("取消") { cancel(task) }.buttonStyle(.glass) }
+            if task.canCancel { Button("取消这条") { cancel(task) }.buttonStyle(.glass) }
             if task.canRetry, task.status != .running { Button("重试") { retry(task) }.buttonStyle(.glass) }
             if task.recordingID != nil {
                 Button("定位") { reveal(task) }.buttonStyle(.glassProminent).tint(Theme.accent)
@@ -314,17 +316,19 @@ struct TaskCenterView: View {
 
     private func reveal(_ task: ActiveTask) {
         guard let id = task.recordingID else { return }
-        nav.reveal(id, isMaterial: task.isMaterial)
-        dismiss()
+        nav.openTaskRecording(id)
     }
 
     private func reveal(_ failure: TaskFailure) {
         guard let id = failure.recordingID else { return }
-        nav.reveal(id, isMaterial: failure.isMaterial)
-        dismiss()
+        nav.openTaskRecording(id)
     }
 
     private func cancel(_ task: ActiveTask) {
+        if nav.qaMockTasks.contains(where: { $0.id == task.id }) {
+            nav.qaMockTasks.removeAll { $0.id == task.id }
+            return
+        }
         switch task.kind {
         case .bluetooth:
             if let id = task.recordingID { store.dropFromDownloads(id) }
@@ -333,7 +337,6 @@ struct TaskCenterView: View {
         default:
             break
         }
-        nav.qaMockTasks.removeAll { $0.id == task.id }
     }
 
     private func retry(_ task: ActiveTask) {
@@ -356,9 +359,15 @@ struct TaskCenterView: View {
 
     private func canRetry(_ failure: TaskFailure) -> Bool {
         switch failure.kind {
-        case .download, .process: failure.recordingID != nil
-        case .link: failure.linkURL != nil
-        case .fileImport: failure.filePath != nil
+        case .download:
+            store.link == .ready && store.recordings.contains { $0.id == failure.recordingID && $0.onDevice && !$0.downloaded }
+        case .process:
+            store.recordings.contains { $0.id == failure.recordingID && $0.downloaded && store.stages[$0.id] == nil }
+        case .link:
+            failure.linkURL != nil && !store.linkJobs.contains { $0.url == failure.linkURL }
+        case .fileImport:
+            failure.filePath.map { FileManager.default.fileExists(atPath: $0) } == true &&
+                !store.importJobs.contains { $0.url?.path == failure.filePath }
         case .video: failure.recordingID != nil
         case .other: false
         }
@@ -369,32 +378,52 @@ struct TaskCenterView: View {
         case .download:
             if let id = failure.recordingID { store.download(id) }
         case .process:
-            if let id = failure.recordingID { store.process(id) }
+            if let id = failure.recordingID {
+                if failure.resumePolishing == true {
+                    store.polishRecording(id)
+                } else {
+                    store.process(id, retranscribe: failure.retranscribe == true,
+                                  cloud: failure.useCloud == true, style: failure.noteStyle)
+                }
+            }
         case .link:
-            if let url = failure.linkURL { store.importLinks(url) }
+            if failure.isMaterial, let id = failure.recordingID {
+                store.redownloadMaterialAudio(id)
+            } else if let url = failure.linkURL {
+                store.importLinks(url)
+            }
         case .fileImport:
-            if let path = failure.filePath { store.importFile(URL(fileURLWithPath: path), consume: false) }
+            if let path = failure.filePath {
+                Task {
+                    if await store.importFileAsync(URL(fileURLWithPath: path), consume: false) != nil {
+                        store.forgetTaskFailure(failure.id)
+                    }
+                }
+            }
         case .video:
             if let id = failure.recordingID { store.fetchVideo(id) }
         case .other:
             break
         }
-        store.forgetTaskFailure(failure.id)
     }
 }
 
 extension Navigator {
     /// QA 专用：在独立数据目录里摆四条同屏任务，验证定位、取消和任务清单。
-    /// 正式运行不会走到这里（RootView 同时检查 dataDir 和环境变量）。
+    /// 正式运行不会走到这里（RootView 检查 QA 包标识和显式启动参数）。
     func installQAMockTasks(from store: BeanStore) {
         guard qaMockTasks.isEmpty else { return }
         let own = store.recordings.filter { !$0.isMaterial }
         guard own.count >= 2 else { return }
+        let material = store.recordings.first(where: \.isMaterial)
         qaMockTasks = [
             ActiveTask(id: "qa-ble", kind: .bluetooth, title: own[0].displayTitle,
                        phase: String(localized: "蓝牙下载 37%"), fraction: 0.37,
                        recordingID: own[0].id, isMaterial: own[0].isMaterial,
                        status: .running, canCancel: true),
+            ActiveTask(id: "qa-wifi", kind: .wifi, title: material?.displayTitle ?? "示例：Wi‑Fi 批次",
+                       phase: String(localized: "Wi‑Fi 下载 28%"), fraction: 0.28,
+                       recordingID: material?.id, isMaterial: material != nil),
             ActiveTask(id: "qa-link", kind: .link, title: String(localized: "示例：B 站链接导入"),
                        phase: String(localized: "下载音轨"), fraction: 0.62,
                        status: .running, linkURL: "https://example.com/demo"),
@@ -407,6 +436,6 @@ extension Navigator {
                        recordingID: own[1].id, isMaterial: own[1].isMaterial,
                        status: .running)
         ]
-        store.addLog("QA 任务夹具：4 条展示任务")
+        store.addLog("QA 任务夹具：5 条展示任务")
     }
 }

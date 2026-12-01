@@ -338,6 +338,7 @@ nonisolated struct LinkLoginRequest: Identifiable, Equatable {
 
 /// 一条正在从链接导入的内容，给界面显示进度用。
 nonisolated struct LinkJob: Identifiable, Equatable {
+    var started = Date.now
     let id = UUID()
     var url: String
     var platform: String
@@ -353,6 +354,7 @@ nonisolated struct LinkJob: Identifiable, Equatable {
 
 /// 本地文件导入任务：展示真实转码进度，失败后由调用方移除。
 nonisolated struct ImportJob: Identifiable, Equatable {
+    var started = Date.now
     let id = UUID()
     var name: String
     /// 源文件：失败后「重新导入」要用同一个文件。
@@ -374,6 +376,10 @@ nonisolated struct TaskFailure: Identifiable, Codable, Equatable {
     var isMaterial = false
     var linkURL: String?
     var filePath: String?
+    var retranscribe: Bool?
+    var useCloud: Bool?
+    var noteStyle: String?
+    var resumePolishing: Bool?
 }
 
 nonisolated struct NoteSection: Codable, Equatable, Identifiable {
@@ -676,6 +682,7 @@ nonisolated func promptDuration(_ t: TimeInterval) -> String {
 
 /// 一次 Wi‑Fi 快传的进度，给界面看的。
 nonisolated struct WiFiSync: Equatable {
+    var started = Date.now
     enum Phase: Equatable { case opening, joining, connecting, transferring, closing }
     var phase: Phase = .opening
     var total: Int

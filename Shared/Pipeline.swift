@@ -1455,7 +1455,7 @@ extension BeanStore {
 
     @discardableResult
     func importFileAsync(_ file: URL, consume: Bool = true, processNow: Bool = true,
-                         onProgress: (@Sendable (Double?) -> Void)? = nil) async -> UInt32? {
+                         recordFailure: Bool = true, onProgress: (@Sendable (Double?) -> Void)? = nil) async -> UInt32? {
         let key = file.standardizedFileURL.path
         guard importingFiles.insert(key).inserted else { return nil }
         importingCount += 1
@@ -1529,26 +1529,35 @@ extension BeanStore {
             return id
         } catch AudioStreamError.writeFailed, AudioStreamError.wavTooLarge {
             try? FileManager.default.removeItem(at: dest)
-            reject(file, String(localized: "写不进磁盘"), consume)
+            reject(file, String(localized: "写不进磁盘"), consume, recordFailure: recordFailure)
             return nil
         } catch {
             try? FileManager.default.removeItem(at: dest)
-            reject(file, String(localized: "不是能识别的音频"), consume)
+            reject(file, String(localized: "不是能识别的音频"), consume, recordFailure: recordFailure)
             return nil
         }
     }
 
     /// 处理不了的文件挪到「没能导入」里，不删，也不反复重试。
-    private func reject(_ file: URL, _ why: String, _ consume: Bool = true) {
-        guard consume else {
-            notice = String(localized: "「\(file.lastPathComponent)」没能导入：\(why)。")
-            return
+    private func reject(_ file: URL, _ why: String, _ consume: Bool = true, recordFailure: Bool = true) {
+        var retryURL = file
+        if consume {
+            let dir = inboxFolder.appendingPathComponent("没能导入", isDirectory: true)
+            let rejected = dir.appendingPathComponent(file.lastPathComponent)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: file, to: rejected)
+                retryURL = rejected
+            } catch {
+                addLog("收件箱：无法移走未导入的文件（错误代码 \((error as NSError).code)）")
+            }
         }
-        let dir = inboxFolder.appendingPathComponent("没能导入", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? FileManager.default.moveItem(at: file, to: dir.appendingPathComponent(file.lastPathComponent))
-        addLog("收件箱：\(file.lastPathComponent) 没能导入（\(why)）")
-        notice = String(localized: "「\(file.lastPathComponent)」没能导入：\(why)。文件已挪到收件箱的「没能导入」文件夹。")
+        let title = String(localized: "「\(file.lastPathComponent)」没能导入")
+        problem = Problem(title: title, detail: why)
+        if recordFailure {
+            recordTaskFailure(TaskFailure(kind: .fileImport, title: file.lastPathComponent, message: why,
+                                          filePath: retryURL.path))
+        }
     }
 
     /// 系统能直接解的格式自己解；解不了的（ogg、amr、微信的 silk 等）交给 ffmpeg，没装 ffmpeg 就放弃。

@@ -97,6 +97,12 @@ final class Navigator {
 
     /// 任务中心：同屏多条任务时先看清单，不猜用户要去哪一条。
     var taskCenterOpen = false
+    var taskDetailID: UInt32?
+
+    func openTaskRecording(_ id: UInt32) {
+        taskDetailID = id
+        taskCenterOpen = true
+    }
     /// 从任务/侧栏直接定位一条录音或素材：换页、清掉筛选，再选中。
     var revealNonce = 0
     var revealTarget: UInt32?
@@ -247,7 +253,22 @@ struct RootView: View {
             }
         }
         .sheet(isPresented: Bindable(nav).linkSheet) { LinkImportSheet() }
-        .sheet(isPresented: Bindable(nav).taskCenterOpen) { TaskCenterView() }
+        .sheet(isPresented: Bindable(nav).taskCenterOpen, onDismiss: { nav.taskDetailID = nil }) {
+            if let id = nav.taskDetailID, let recording = store.recordings.first(where: { $0.id == id }) {
+                VStack(spacing: 0) {
+                    HStack {
+                        Button("任务", systemImage: "chevron.left") { nav.taskDetailID = nil }
+                        Spacer()
+                        Button("完成") { nav.taskCenterOpen = false }.keyboardShortcut(.defaultAction)
+                    }
+                    .padding(12)
+                    RecordingDetail(recording: recording, fromTaskCenter: true).id(id)
+                }
+                .frame(minWidth: 620, idealWidth: 720, minHeight: 460, idealHeight: 530)
+            } else {
+                TaskCenterView()
+            }
+        }
         .sheet(item: Binding(get: { store.linkLogin }, set: { store.linkLogin = $0 })) { request in LinkLoginSheet(request: request) }
         .overlay(alignment: .top) {
             if let just = store.justRecorded, !(nav.stageOpen && store.recState != .idle) {
@@ -1303,7 +1324,7 @@ struct RecordingsView: View {
                 Button("重新读取录音豆", systemImage: "arrow.clockwise") { store.refreshFiles() }
                     .disabled(store.link != .ready || store.loadingList || store.pull != nil)
                 if store.wifi == nil, store.pull != nil || !store.queue.isEmpty {
-                    Button("取消下载", systemImage: "xmark.circle") { store.cancelDownloads() }
+                    Button("取消整批蓝牙下载", systemImage: "xmark.circle") { store.cancelDownloads() }
                 } else if store.recordings.contains(where: { $0.onDevice && !$0.downloaded && !$0.inProgress }) {
                     Button("全部下载", systemImage: "arrow.down.circle") { store.downloadAll() }.disabled(!store.encryptionReady)
                     if store.canWiFiSync, store.pendingWiFiBytes > 2 * 1024 * 1024 {
@@ -1528,6 +1549,7 @@ struct RecordingDetail: View {
     @Environment(BeanStore.self) private var store
     @Environment(Navigator.self) private var nav
     let recording: Recording
+    var fromTaskCenter = false
     @State private var title = ""
     @State private var showingFullTitle = false
     @State private var tab = 0
@@ -1621,7 +1643,7 @@ struct RecordingDetail: View {
 
     /// 从人物页跳过来时，顶上留一条「返回某人」。
     @ViewBuilder private var returnBar: some View {
-        if nav.returnPersonID != nil, nav.returnRoute == .people {
+        if !fromTaskCenter, nav.returnPersonID != nil, nav.returnRoute == .people {
             // 原人物已因合并被删：跟着 merge_log 找到幸存主卡；找不到就安全降级。
             let survivor = nav.returnPersonID.flatMap { survivingPersonID(for: $0) }
             let survivorName = survivor.flatMap { id in store.people.first(where: { $0.id == id })?.displayName }
@@ -1650,7 +1672,7 @@ struct RecordingDetail: View {
 
     /// 人物页带着时间点跳过来：切到文字稿、把目标句交给 TranscriptView 高亮。
     private func consumeTranscriptTarget() {
-        guard let t = nav.pendingTranscriptTarget, t.recording == recording.id else { return }
+        guard !fromTaskCenter, let t = nav.pendingTranscriptTarget, t.recording == recording.id else { return }
         nav.pendingTranscriptTarget = nil
         tab = 1
         targetStart = t.start
@@ -1894,7 +1916,9 @@ struct RecordingDetail: View {
                     ProgressView(value: pull.fraction) { Text("正在通过蓝牙下载 \(Int(pull.fraction * 100))%") }
                     Text("蓝牙比较慢，长录音要等几分钟。期间请让录音豆留在电脑旁边。").font(.callout).foregroundStyle(.secondary)
                     HStack {
-                        Button("取消") { store.cancelDownloads() }
+                        if store.wifi == nil {
+                            Button("取消这条下载") { store.dropFromDownloads(recording.id) }
+                        }
                         if store.wifiSyncWorthOffering { Button("改用 Wi‑Fi 快传…") { nav.confirmWiFiSync = true } }
                     }
                 }

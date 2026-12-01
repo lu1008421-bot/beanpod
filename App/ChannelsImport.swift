@@ -11,8 +11,8 @@ extension BeanStore {
     func importChannels(_ id: UUID, _ url: String) async {
         let platform = "视频号"
         guard let sph = ChannelsAPI.sphId(url) else {
-            problem = Problem(title: String(localized: "这条视频号链接没能导入"),
-                              detail: String(localized: "链接里没找到作品号。在视频号里点「分享 → 复制链接」，贴进来的应该是 https://weixin.qq.com/sph/… 这样的链接。"))
+            reportLinkProblem(id, Problem(title: String(localized: "这条视频号链接没能导入"),
+                              detail: String(localized: "链接里没找到作品号。在视频号里点「分享 → 复制链接」，贴进来的应该是 https://weixin.qq.com/sph/… 这样的链接。")))
             return
         }
         // 不登录也能看到标题和作者：先填上，列表里认得出是哪一条
@@ -37,15 +37,15 @@ extension BeanStore {
             let justLoggedIn = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
                 .map { Date.now.timeIntervalSince($0) < 300 } ?? false
             if justLoggedIn {
-                problem = Problem(title: String(localized: "这条视频号链接没能导入"),
-                                  detail: String(localized: "\(known)刚登录的腾讯元宝没解析出这条视频\(why.isEmpty ? "" : "（\(why)）")。可能这条作品不让在网页上看，过一会儿再试。"))
+                reportLinkProblem(id, Problem(title: String(localized: "这条视频号链接没能导入"),
+                                  detail: String(localized: "\(known)刚登录的腾讯元宝没解析出这条视频\(why.isEmpty ? "" : "（\(why)）")。可能这条作品不让在网页上看，过一会儿再试。")))
             } else {
                 try? FileManager.default.removeItem(at: file)
                 linkLogin = LinkLoginRequest(platform: platform, url: url, hint: String(localized: "\(known)上次在豆仓登录的腾讯元宝过期了，再扫一次码。"))
             }
         case .failed(let why):
             addLog("视频号导入失败：\(why)")
-            problem = Problem(title: String(localized: "这条视频号链接没能导入"), detail: known + why)
+            reportLinkProblem(id, Problem(title: String(localized: "这条视频号链接没能导入"), detail: known + why))
         case .found(let feed):
             let title = feed.title.isEmpty ? (preview?.title ?? "") : feed.title
             let author = feed.author.isEmpty ? (preview?.author ?? "") : feed.author
@@ -59,13 +59,13 @@ extension BeanStore {
             var got = false
             for link in feed.videos where !got { got = await ChannelsAPI.download(link, to: media) }
             guard got else {
-                problem = Problem(title: String(localized: "这条视频号链接没能导入"), detail: String(localized: "\(known)视频地址拿到了，但没下下来。看看网络，再试一次。"))
+                reportLinkProblem(id, Problem(title: String(localized: "这条视频号链接没能导入"), detail: String(localized: "\(known)视频地址拿到了，但没下下来。看看网络，再试一次。")))
                 return
             }
             setLinkJob(id, title: title, progress: 0.8)
             guard let audio = await audioTrack(of: media, in: work) else {
                 // 下下来的文件抽不出声音：多半是加密过的视频，或者给的不是视频
-                problem = Problem(title: String(localized: "这条视频号链接没能导入"), detail: String(localized: "\(known)视频下下来了，但抽不出声音，可能是加密过的视频。"))
+                reportLinkProblem(id, Problem(title: String(localized: "这条视频号链接没能导入"), detail: String(localized: "\(known)视频下下来了，但抽不出声音，可能是加密过的视频。")))
                 return
             }
             await finishLinkImport(id, audio: audio, title: title, author: author,

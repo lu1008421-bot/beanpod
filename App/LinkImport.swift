@@ -46,6 +46,15 @@ extension BeanStore {
         }
     }
 
+    func reportLinkProblem(_ id: UUID, _ issue: Problem, recordingID: UInt32? = nil) {
+        problem = issue
+        guard let job = linkJobs.first(where: { $0.id == id }) else { return }
+        recordTaskFailure(TaskFailure(
+            kind: .link, title: job.title ?? job.url, message: issue.detail.isEmpty ? issue.title : issue.detail,
+            recordingID: recordingID, isMaterial: recordingID != nil, linkURL: job.url
+        ))
+    }
+
     private func runLink(_ id: UUID) async {
         guard let i = linkJobs.firstIndex(where: { $0.id == id }) else { return }
         linkJobs[i].working = true
@@ -70,7 +79,7 @@ extension BeanStore {
         }
 
         guard let tool = await Self.findTool("yt-dlp") else {
-            problem = Problem(title: String(localized: "没找到下载工具 yt-dlp"), detail: String(localized: "从链接导入要靠它。在终端里运行下面这行装上，再试一次：\nbrew install yt-dlp ffmpeg"))
+            reportLinkProblem(id, Problem(title: String(localized: "没找到下载工具 yt-dlp"), detail: String(localized: "从链接导入要靠它。在终端里运行下面这行装上，再试一次：\nbrew install yt-dlp ffmpeg")))
             linkJobs.removeAll()      // 后面排着的也都下不了
             return
         }
@@ -118,10 +127,10 @@ extension BeanStore {
                 linkLogin = LinkLoginRequest(platform: platform, url: url)
             } else if Self.needsLogin(result.errors), !login.isEmpty {
                 // 已经登录过还是被拦：再弹登录窗口只会原地打转
-                problem = Problem(title: String(localized: "这条\(platform)链接没能导入"),
-                                  detail: String(localized: "已经带着你在豆仓里的\(platform)登录状态试过了，还是被拦下。可能是登录过期了（去设置的「连接」里清掉重新登录），也可能是\(platform)改了接口。"))
+                reportLinkProblem(id, Problem(title: String(localized: "这条\(platform)链接没能导入"),
+                                  detail: String(localized: "已经带着你在豆仓里的\(platform)登录状态试过了，还是被拦下。可能是登录过期了（去设置的「连接」里清掉重新登录），也可能是\(platform)改了接口。")))
             } else {
-                problem = Problem(title: String(localized: "这条\(platform)链接没能导入"), detail: Self.explain(result.errors, platform: platform))
+                reportLinkProblem(id, Problem(title: String(localized: "这条\(platform)链接没能导入"), detail: Self.explain(result.errors, platform: platform)))
             }
             return
         }
@@ -352,9 +361,9 @@ extension BeanStore {
                 }
             }
         }
-        guard let rid = await importFileAsync(audio, consume: true, processNow: false, onProgress: transcodeProgress),
+        guard let rid = await importFileAsync(audio, consume: true, processNow: false, recordFailure: false, onProgress: transcodeProgress),
               let k = recordings.firstIndex(where: { $0.id == rid }) else {
-            problem = Problem(title: String(localized: "这条\(platform)链接没能导入"), detail: String(localized: "声音下下来了，但豆仓读不出这个音频文件。"))
+            reportLinkProblem(id, Problem(title: String(localized: "这条\(platform)链接没能导入"), detail: String(localized: "声音下下来了，但豆仓读不出这个音频文件。")))
             return
         }
         recordings[k].title = title.isEmpty ? nil : String(title.prefix(80))
@@ -367,10 +376,10 @@ extension BeanStore {
             let got = Int(recordings[k].duration), total = Int(expected)
             audioComplete = false
             addLog("素材音频不完整：\(got)s / \(total)s（\(rid)）")
-            problem = Problem(
+            reportLinkProblem(id, Problem(
                 title: String(localized: "音频不完整：仅下载到 \(got) 秒 / 原片 \(total) 秒"),
                 detail: String(localized: "自动重解和换线路重下后仍然缺了一截。文字稿和字幕已保留，可以在这条素材详情的「⋯」里点「重新下载音频」再试一次。")
-            )
+            ), recordingID: rid)
         } else {
             audioComplete = true
         }

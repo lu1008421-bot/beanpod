@@ -296,16 +296,6 @@ final class BeanStore {
     private func noteTaskFailure(for problem: Problem?) {
         guard let problem else { return }
         let message = problem.detail.isEmpty ? problem.title : problem.detail
-        if let job = linkJobs.first(where: \.working) {
-            recordTaskFailure(TaskFailure(kind: .link, title: job.title ?? job.url,
-                                          message: message, linkURL: job.url))
-            return
-        }
-        if let job = importJobs.first {
-            recordTaskFailure(TaskFailure(kind: .fileImport, title: job.name,
-                                          message: message, filePath: job.url?.path))
-            return
-        }
         guard let action = problem.action else { return }
         switch action {
         case .download(let id):
@@ -315,7 +305,9 @@ final class BeanStore {
         case .process(let id), .polish(let id):
             let rec = recordings.first { $0.id == id }
             recordTaskFailure(TaskFailure(kind: .process, title: rec?.displayTitle ?? String(localized: "录音 \(id)"),
-                                          message: message, recordingID: id, isMaterial: rec?.isMaterial ?? false))
+                                          message: message, recordingID: id, isMaterial: rec?.isMaterial ?? false,
+                                          retranscribe: retranscribing.contains(id), useCloud: viaCloud.contains(id),
+                                          noteStyle: pendingNoteStyles[id], resumePolishing: action == .polish(id)))
         default:
             break
         }
