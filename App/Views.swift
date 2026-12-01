@@ -690,6 +690,7 @@ struct SourceLine: View {
 struct SettingsChip: View {
     @Environment(\.openSettings) private var openSettings
     @State private var hover = false
+    @FocusState private var keyboardFocused: Bool
 
     var body: some View {
         Button { openSettings() } label: {
@@ -698,11 +699,18 @@ struct SettingsChip: View {
                 .foregroundStyle(hover ? Theme.warm900 : Theme.warm500)
                 .frame(width: 36).frame(maxHeight: .infinity)
                 .background(Theme.surface.opacity(hover ? 1 : 0.7), in: .rect(cornerRadius: Theme.Radius.card))
-                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(Theme.warm200.opacity(0.6), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card)
+                    .strokeBorder(keyboardFocused ? Theme.accent : Theme.warm200.opacity(0.6), lineWidth: keyboardFocused ? 2 : 1))
                 .shadow(color: .black.opacity(0.03), radius: 2, y: 1)
                 .contentShape(.rect(cornerRadius: Theme.Radius.card))
         }
         .buttonStyle(PressScale())
+        .focusable(interactions: .edit)
+        .focused($keyboardFocused)
+        .onKeyPress(keys: [.space, .return]) { _ in
+            openSettings()
+            return .handled
+        }
         .onHover { hover = $0 }
         .help("设置（⌘,）")
         .accessibilityLabel("设置")
@@ -713,6 +721,7 @@ struct SettingsChip: View {
 struct DeviceChip: View {
     @Environment(BeanStore.self) private var store
     @Environment(Navigator.self) private var nav
+    @FocusState private var keyboardFocused: Bool
 
     var body: some View {
         let on = nav.route == .device
@@ -737,11 +746,18 @@ struct DeviceChip: View {
             }
             .padding(.horizontal, 9).padding(.vertical, 11)
             .background(Theme.surface.opacity(0.7), in: .rect(cornerRadius: Theme.Radius.card))
-            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(on ? Theme.accent.opacity(0.6) : Theme.warm200.opacity(0.6), lineWidth: on ? 1.5 : 1))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card)
+                .strokeBorder(on || keyboardFocused ? Theme.accent : Theme.warm200.opacity(0.6), lineWidth: keyboardFocused ? 2 : 1))
             .shadow(color: .black.opacity(0.03), radius: 2, y: 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable(interactions: .edit)
+        .focused($keyboardFocused)
+        .onKeyPress(keys: [.space, .return]) { _ in
+            nav.route = .device
+            return .handled
+        }
         .help(showCard ? "\(store.card.name)：卡里的录音和连接" : "\(store.link == .ready ? store.displayDeviceName : String(localized: "录音豆"))：电量、存储和连接")
     }
 
