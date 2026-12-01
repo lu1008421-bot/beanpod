@@ -12,6 +12,13 @@ import WebKit
 /// 要登录才能看的：弹一个登录窗口，用户自己在里面登录（扫码或输入，豆仓不经手密码），
 /// 登录状态只存在这台 Mac 上，以后下载这个平台时带上。不读浏览器里的登录状态。
 extension BeanStore {
+    /// 只取消还在排队的链接任务；正在下载的那条没有安全的取消点，不假装能停。
+    func cancelQueuedLink(_ id: UUID) {
+        guard let job = linkJobs.first(where: { $0.id == id }), !job.working else { return }
+        linkJobs.removeAll { $0.id == id }
+        addLog("取消排队中的链接导入：\(job.platform) \(job.url)")
+    }
+
     /// keepVideo：导入窗口里单独勾过「保留画面」的链接（没勾过的按设置）。
     func importLinks(_ text: String, keepVideo: [String: Bool] = [:]) {
         var skipped: [Recording] = []

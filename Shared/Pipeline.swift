@@ -1498,7 +1498,7 @@ extension BeanStore {
         defer { reservedImportIDs.remove(id) }
         let dest = wavURL(id)
         // 创建、更新、清理必须用同一个 id：直接复用 ImportJob 自带的 id。
-        let importJob = ImportJob(name: name)
+        let importJob = ImportJob(name: name, url: file)
         let jobID = importJob.id
         importJobs.append(importJob)
         defer { importJobs.removeAll { $0.id == jobID } }

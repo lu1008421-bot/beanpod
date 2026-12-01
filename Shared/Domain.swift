@@ -355,9 +355,25 @@ nonisolated struct LinkJob: Identifiable, Equatable {
 nonisolated struct ImportJob: Identifiable, Equatable {
     let id = UUID()
     var name: String
+    /// 源文件：失败后「重新导入」要用同一个文件。
+    var url: URL?
     var phase: String = "正在转换音频格式"
     /// nil 表示 ffmpeg 兜底等未知进度，UI 显示流动条。
     var progress: Double?
+}
+
+/// 最近一次失败的任务。只留重试和定位所需的字段，不存正文。
+nonisolated struct TaskFailure: Identifiable, Codable, Equatable {
+    enum Kind: String, Codable { case download, link, fileImport, process, video, other }
+    var id = UUID()
+    var date = Date.now
+    var kind: Kind
+    var title: String
+    var message: String
+    var recordingID: UInt32?
+    var isMaterial = false
+    var linkURL: String?
+    var filePath: String?
 }
 
 nonisolated struct NoteSection: Codable, Equatable, Identifiable {

@@ -86,6 +86,20 @@ final class Navigator {
         returnRoute = nil
         returnPersonID = nil
     }
+
+    /// 任务中心：同屏多条任务时先看清单，不猜用户要去哪一条。
+    var taskCenterOpen = false
+    /// 从任务/侧栏直接定位一条录音或素材：换页、清掉筛选，再选中。
+    var revealNonce = 0
+    var revealTarget: UInt32?
+    func reveal(_ id: UInt32, isMaterial: Bool) {
+        revealTarget = id
+        selection = id
+        route = isMaterial ? .materials : .all
+        revealNonce &+= 1
+    }
+    /// 仅 QA 构建注入的展示用任务，正式运行时始终为空。
+    var qaMockTasks: [ActiveTask] = []
     }
 
 struct RootView: View {
@@ -225,6 +239,7 @@ struct RootView: View {
             }
         }
         .sheet(isPresented: Bindable(nav).linkSheet) { LinkImportSheet() }
+        .sheet(isPresented: Bindable(nav).taskCenterOpen) { TaskCenterView() }
         .sheet(item: Binding(get: { store.linkLogin }, set: { store.linkLogin = $0 })) { request in LinkLoginSheet(request: request) }
         .overlay(alignment: .top) {
             if let just = store.justRecorded, !(nav.stageOpen && store.recState != .idle) {
@@ -260,6 +275,10 @@ struct RootView: View {
         .modifier(ProjectDialogs())
         .onAppear {
             if !UserDefaults.standard.bool(forKey: "welcomed"), store.recordings.isEmpty { nav.welcomeOpen = true }
+            if BeanStore.dataDir != nil,
+               ProcessInfo.processInfo.environment["BEANPOD_QA_MOCK_TASKS"] == "1" {
+                nav.installQAMockTasks(from: store)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NotificationRouter.open)) { note in
             if let id = note.object as? UInt32 { nav.stageOpen = false; nav.open(id) }
@@ -453,7 +472,7 @@ struct Sidebar: View {
                 .padding(.bottom, 8)
             }
             .scrollBounceBehavior(.basedOnSize)
-            globalProgressCapsule
+            TaskSummaryChip()
             Divider().overlay(Theme.warm200.opacity(0.6)).padding(.horizontal, -16).padding(.bottom, 14)
             HStack(spacing: 6) {
                 DeviceChip()
@@ -462,40 +481,6 @@ struct Sidebar: View {
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 16)
-    }
-
-    /// 侧栏底部全局进度胶囊：任意页面都能看到下载/导入/处理进度，点击跳到录音页。
-    @ViewBuilder private var globalProgressCapsule: some View {
-        let stage = store.foregroundStage
-        let link = store.linkJobs.first(where: { $0.working || ($0.progress ?? 0) > 0 })
-        let imported = store.importJobs.first
-        let label: String? = if let stage {
-            switch stage {
-            case .queued: "排队中"
-            case .diarizing: "声纹分人"
-            case .transcribing: "转写"
-            case .analyzing: "整理纪要"
-            case .polishing: "润色"
-            case .extractingPeople: "人物整理"
-            }
-        } else if let link { link.phase } else if let imported { imported.phase } else { nil }
-        let fraction: Double? = if let stage { stage.progressValue }
-            else if let link { link.progress } else { imported?.progress }
-        if let label {
-            Button { nav.route = .all } label: {
-                HStack(spacing: 8) {
-                    ProgressView(value: fraction).progressViewStyle(.linear).frame(width: 90)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.warm800)
-                        Text(fraction.map { "\(Int($0 * 100))%" } ?? "等待中…").font(.system(size: 10)).foregroundStyle(Theme.warm500)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(Theme.warm100.opacity(0.8), in: .rect(cornerRadius: Theme.Radius.card))
-            }
-            .buttonStyle(.plain).padding(.bottom, 10)
-        }
     }
 
     /// 项目：小标题、加号，下面一个个项目。右键可以改名、删掉。
@@ -1194,6 +1179,12 @@ struct RecordingsView: View {
         .onChange(of: items.map(\.id)) { pickFirstIfNeeded(); picked.formIntersection(Set(items.map(\.id))) }
         .onChange(of: nav.route) { selecting = false; picked = []; platform = nil }
         .onChange(of: nav.route) { if nav.route == .starred { nav.route = .all; quick = .starred } }
+        .onChange(of: nav.revealNonce) {
+            guard let id = nav.revealTarget else { return }
+            query = ""; quick = .all; source = nil; platform = nil
+            selecting = false; picked = []
+            nav.selection = id
+        }
     }
 
     private var emptyIcon: String {

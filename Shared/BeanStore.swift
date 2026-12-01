@@ -231,11 +231,76 @@ final class BeanStore {
             }
         }
     }
-    var problem: Problem?
+    var problem: Problem? {
+        didSet { noteTaskFailure(for: problem) }
+    }
+    /// 最近失败的任务（最多 20 条），给侧栏「任务」和重试入口用。存在 UserDefaults，重开还在。
+    var taskFailures: [TaskFailure] = []
     /// 只有一句话的提示。
     var notice: String? {
         get { problem?.title }
         set { problem = newValue.map { Problem(title: $0) } }
+    }
+
+    private static let taskFailuresKey = "taskFailures"
+
+    private func loadTaskFailures() {
+        guard let data = UserDefaults.standard.data(forKey: Self.taskFailuresKey),
+              let list = try? JSONDecoder().decode([TaskFailure].self, from: data) else { return }
+        taskFailures = Array(list.prefix(20))
+    }
+
+    private func persistTaskFailures() {
+        guard let data = try? JSONEncoder().encode(taskFailures) else { return }
+        UserDefaults.standard.set(data, forKey: Self.taskFailuresKey)
+    }
+
+    /// 失败后留一条可重试的记录；同一任务短时间重复报同一个错只留一条。
+    func recordTaskFailure(_ failure: TaskFailure) {
+        if let last = taskFailures.first, last.kind == failure.kind, last.title == failure.title,
+           abs(last.date.timeIntervalSince(failure.date)) < 5 { return }
+        taskFailures.insert(failure, at: 0)
+        if taskFailures.count > 20 { taskFailures.removeLast(taskFailures.count - 20) }
+        persistTaskFailures()
+    }
+
+    func forgetTaskFailure(_ id: UUID) {
+        taskFailures.removeAll { $0.id == id }
+        persistTaskFailures()
+    }
+
+    func clearTaskFailures() {
+        taskFailures.removeAll()
+        persistTaskFailures()
+    }
+
+    /// 从现有错误里认出是哪条任务失败了。只记有明确任务上下文的错误，设置类提示不进来。
+    private func noteTaskFailure(for problem: Problem?) {
+        guard let problem else { return }
+        let message = problem.detail.isEmpty ? problem.title : problem.detail
+        if let job = linkJobs.first(where: \.working) {
+            recordTaskFailure(TaskFailure(kind: .link, title: job.title ?? job.url,
+                                          message: message, linkURL: job.url))
+            return
+        }
+        if let job = importJobs.first {
+            recordTaskFailure(TaskFailure(kind: .fileImport, title: job.name,
+                                          message: message, filePath: job.url?.path))
+            return
+        }
+        guard let action = problem.action else { return }
+        switch action {
+        case .download(let id):
+            let rec = recordings.first { $0.id == id }
+            recordTaskFailure(TaskFailure(kind: .download, title: rec?.displayTitle ?? String(localized: "录音 \(id)"),
+                                          message: message, recordingID: id, isMaterial: rec?.isMaterial ?? false))
+        case .process(let id), .polish(let id):
+            let rec = recordings.first { $0.id == id }
+            recordTaskFailure(TaskFailure(kind: .process, title: rec?.displayTitle ?? String(localized: "录音 \(id)"),
+                                          message: message, recordingID: id, isMaterial: rec?.isMaterial ?? false))
+        default:
+            break
+        }
     }
     /// 窗口顶部滑出来的一条轻提示，几秒后自己消失。
     var banner: Banner?
@@ -371,6 +436,7 @@ final class BeanStore {
         loadTrash()
         loadProjects()
         loadPeople()
+        loadTaskFailures()
         guard startupUpgradeError == nil else { return }
         // 人物卡上次关闭前可能改过名/合并过：启动时把录音里的说话人标签和人物名单对齐一次
         syncPeopleToLibrary()
@@ -1173,7 +1239,14 @@ final class BeanStore {
     private func failPull(_ id: UInt32, _ message: String?) {
         guard job?.id == id else { return }
         job = nil; pull = nil
-        if let message { problem = Problem(title: String(localized: "这条录音没下载下来"), detail: message, action: .device) }
+        if let message {
+            let rec = recordings.first { $0.id == id }
+            recordTaskFailure(TaskFailure(kind: .download,
+                                          title: rec?.displayTitle ?? String(localized: "录音 \(id)"),
+                                          message: message, recordingID: id,
+                                          isMaterial: rec?.isMaterial ?? false))
+            problem = Problem(title: String(localized: "这条录音没下载下来"), detail: message, action: .device)
+        }
         startNextPull()
     }
 
