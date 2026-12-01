@@ -30,7 +30,8 @@ struct BeanPodApp: App {
                     .onChange(of: scenePhase) { _, phase in
                         if phase == .background { store.flushLibrarySync() }
                     }
-                    .frame(minWidth: 980, minHeight: 600)
+                    // 标题栏在 548 点内容区之外，最小窗口外框为 980 × 600。
+                    .frame(minWidth: 980, minHeight: 548)
                     .containerBackground(.clear, for: .window)
             }
         }
