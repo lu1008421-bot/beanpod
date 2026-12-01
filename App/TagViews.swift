@@ -18,36 +18,31 @@ struct SidebarTags: View {
                 Text("整理过的录音会自动打上标签，也可以在录音页自己加。")
                     .font(.system(size: 11)).foregroundStyle(Theme.warm400).lineLimit(2).padding(.horizontal, 12)
             } else {
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(tags, id: \.tag) { t in
-                            let on = nav.route == .tag(t.tag)
-                            Button { nav.route = .tag(t.tag) } label: {
-                                HStack(spacing: 8) {
-                                    Text("#").font(.system(size: 13, weight: .semibold)).frame(width: 20)
-                                        .foregroundStyle(on ? Theme.accent : Theme.warm400)
-                                    Text(t.tag).font(.system(size: 13, weight: on ? .semibold : .regular))
-                                        .foregroundStyle(on ? Theme.accent : Theme.warm700).lineLimit(1)
-                                    Spacer()
-                                    Text("\(t.count)").font(.system(size: 11)).monospacedDigit()
-                                        .foregroundStyle(on ? Theme.accent : Theme.warm400)
-                                }
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(on ? Theme.accent.opacity(0.12) : .clear, in: .rect(cornerRadius: Theme.Radius.card))
-                                .contentShape(Rectangle())
+                LazyVStack(spacing: 2) {
+                    ForEach(tags, id: \.tag) { t in
+                        let on = nav.route == .tag(t.tag)
+                        Button { nav.route = .tag(t.tag) } label: {
+                            HStack(spacing: 8) {
+                                Text("#").font(.system(size: 13, weight: .semibold)).frame(width: 20)
+                                    .foregroundStyle(on ? Theme.accent : Theme.warm400)
+                                Text(t.tag).font(.system(size: 13, weight: on ? .semibold : .regular))
+                                    .foregroundStyle(on ? Theme.accent : Theme.warm700).lineLimit(1)
+                                Spacer()
+                                Text("\(t.count)").font(.system(size: 11)).monospacedDigit()
+                                    .foregroundStyle(on ? Theme.accent : Theme.warm400)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("标签 \(t.tag)，\(t.count) 条")
-                            .contextMenu {
-                                Button("改名…") { newName = t.tag; renaming = t.tag }
-                                Button("从所有录音去掉…", role: .destructive) { deleting = t.tag }
-                            }
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(on ? Theme.accent.opacity(0.12) : .clear, in: .rect(cornerRadius: Theme.Radius.card))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("标签 \(t.tag)，\(t.count) 条")
+                        .contextMenu {
+                            Button("改名…") { newName = t.tag; renaming = t.tag }
+                            Button("从所有录音去掉…", role: .destructive) { deleting = t.tag }
                         }
                     }
                 }
-                // 只占实际需要的高度，标签多了才滚
-                .frame(height: min(204, CGFloat(tags.count) * 31))
-                .scrollBounceBehavior(.basedOnSize)
             }
         }
         .alert("给标签改名", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {

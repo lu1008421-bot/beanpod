@@ -408,43 +408,51 @@ struct Sidebar: View {
 
             SidebarRecord().padding(.bottom, 20)
 
-            VStack(spacing: 4) {
-                item(String(localized: "总览"), "house.fill", 0) { nav.route = .dashboard }
-                item(String(localized: "录音"), "waveform", 1, count: store.ownRecordings.count) { nav.route = .all }
-                item(String(localized: "素材"), "play.rectangle.fill", 3, count: store.recordings.filter(\.isMaterial).count) { nav.route = .materials }
-                // 语音输入：开着「记下说过的话」或者已经记过才出现
-                if store.settings.dictationSave || !store.dictations.isEmpty {
-                    item(String(localized: "语音输入"), "keyboard", 4, count: store.dictations.count) { nav.route = .dictation }
-                }
-                item(String(localized: "知识库"), "book.closed.fill", 2) { nav.route = .knowledge }
-                item(String(localized: "人物"), "person.2.fill", 5, count: store.pendingPeopleCount) { nav.route = .people }
-            }
-            projectList.padding(.top, 20)
-            SidebarTags().padding(.top, 16)
-            Spacer(minLength: 0)
-            // 最近删除：里面有东西（或者正开着）才出现
-            if !store.trash.isEmpty || nav.route == .trash {
-                let on = nav.route == .trash
-                Button { nav.route = .trash } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "trash").font(.system(size: 12)).frame(width: 20)
-                            .foregroundStyle(on ? Theme.accent : Theme.warm400)
-                        Text("最近删除").font(.system(size: 13, weight: on ? .semibold : .regular))
-                            .foregroundStyle(on ? Theme.accent : Theme.warm700)
-                        Spacer()
-                        if !store.trash.isEmpty {
-                            Text("\(store.trash.count)").font(.system(size: 11)).monospacedDigit()
-                                .foregroundStyle(on ? Theme.accent : Theme.warm400)
+            // 中间整块可滚：窗口再矮，导航、项目、标签和最近删除也都能滚到；
+            // 品牌、录音按钮和底部的设备/设置始终留在原位。
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(spacing: 4) {
+                        item(String(localized: "总览"), "house.fill", 0) { nav.route = .dashboard }
+                        item(String(localized: "录音"), "waveform", 1, count: store.ownRecordings.count) { nav.route = .all }
+                        item(String(localized: "素材"), "play.rectangle.fill", 3, count: store.recordings.filter(\.isMaterial).count) { nav.route = .materials }
+                        // 语音输入：开着「记下说过的话」或者已经记过才出现
+                        if store.settings.dictationSave || !store.dictations.isEmpty {
+                            item(String(localized: "语音输入"), "keyboard", 4, count: store.dictations.count) { nav.route = .dictation }
                         }
+                        item(String(localized: "知识库"), "book.closed.fill", 2) { nav.route = .knowledge }
+                        item(String(localized: "人物"), "person.2.fill", 5, count: store.pendingPeopleCount) { nav.route = .people }
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(on ? Theme.accent.opacity(0.12) : .clear, in: .rect(cornerRadius: Theme.Radius.card))
-                    .contentShape(Rectangle())
+                    projectList.padding(.top, 20)
+                    SidebarTags().padding(.top, 16)
+                    // 最近删除：里面有东西（或者正开着）才出现
+                    if !store.trash.isEmpty || nav.route == .trash {
+                        let on = nav.route == .trash
+                        Button { nav.route = .trash } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "trash").font(.system(size: 12)).frame(width: 20)
+                                    .foregroundStyle(on ? Theme.accent : Theme.warm400)
+                                Text("最近删除").font(.system(size: 13, weight: on ? .semibold : .regular))
+                                    .foregroundStyle(on ? Theme.accent : Theme.warm700)
+                                Spacer()
+                                if !store.trash.isEmpty {
+                                    Text("\(store.trash.count)").font(.system(size: 11)).monospacedDigit()
+                                        .foregroundStyle(on ? Theme.accent : Theme.warm400)
+                                }
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(on ? Theme.accent.opacity(0.12) : .clear, in: .rect(cornerRadius: Theme.Radius.card))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 12)
+                        .accessibilityLabel("最近删除，\(store.trash.count) 条")
+                    }
                 }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 8)
-                .accessibilityLabel("最近删除，\(store.trash.count) 条")
             }
+            .scrollBounceBehavior(.basedOnSize)
             globalProgressCapsule
             Divider().overlay(Theme.warm200.opacity(0.6)).padding(.horizontal, -16).padding(.bottom, 14)
             HStack(spacing: 6) {
@@ -508,34 +516,29 @@ struct Sidebar: View {
                     .font(.system(size: 11)).foregroundStyle(Theme.warm400).lineLimit(2)
                     .padding(.horizontal, 12)
             }
-            ScrollView {
-                VStack(spacing: 2) {
-                    ForEach(store.projects) { p in
-                        let on = nav.route == .project(p.id)
-                        Button { nav.route = .project(p.id) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: on ? "folder.fill" : "folder").font(.system(size: 13)).frame(width: 20)
-                                    .foregroundStyle(on ? Theme.accent : Theme.warm500)
-                                Text(p.name).font(.system(size: 13, weight: on ? .semibold : .regular))
-                                    .foregroundStyle(on ? Theme.warm900 : Theme.warm700).lineLimit(1)
-                                Spacer()
-                                Text("\(store.count(in: p.id))").font(.system(size: 11)).monospacedDigit().foregroundStyle(Theme.warm400)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(on ? Theme.warm300.opacity(0.4) : .clear, in: .rect(cornerRadius: Theme.Radius.card))
-                            .contentShape(Rectangle())
+            VStack(spacing: 2) {
+                ForEach(store.projects) { p in
+                    let on = nav.route == .project(p.id)
+                    Button { nav.route = .project(p.id) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: on ? "folder.fill" : "folder").font(.system(size: 13)).frame(width: 20)
+                                .foregroundStyle(on ? Theme.accent : Theme.warm500)
+                            Text(p.name).font(.system(size: 13, weight: on ? .semibold : .regular))
+                                .foregroundStyle(on ? Theme.warm900 : Theme.warm700).lineLimit(1)
+                            Spacer()
+                            Text("\(store.count(in: p.id))").font(.system(size: 11)).monospacedDigit().foregroundStyle(Theme.warm400)
                         }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button("重命名…") { nav.renamingProject = p.id }
-                            Button("删除项目…", role: .destructive) { nav.deletingProject = p.id }
-                        }
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(on ? Theme.warm300.opacity(0.4) : .clear, in: .rect(cornerRadius: Theme.Radius.card))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("重命名…") { nav.renamingProject = p.id }
+                        Button("删除项目…", role: .destructive) { nav.deletingProject = p.id }
                     }
                 }
             }
-            // 只占项目实际需要的高度，多了才滚；不然空着也会把侧栏顶上的东西挤出窗口
-            .frame(height: min(204, CGFloat(store.projects.count) * 34))
-            .scrollBounceBehavior(.basedOnSize)
         }
     }
 
@@ -1170,9 +1173,9 @@ struct RecordingsView: View {
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.surface.opacity(0.8))
         }
-        // 窗口窄的时候列表让一点宽度给右边的详情：详情至少留 480，列表在 300～368 之间
+        // 窗口窄的时候列表让一点宽度给右边的详情：详情至少留 520，列表在 260～368 之间
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { total in
-            listWidth = min(368, max(300, (total - 480).rounded()))
+            listWidth = min(368, max(260, min(total * 0.32, total - 520).rounded()))
         }
         .navigationTitle(title)
         .toolbar(removing: .title)
@@ -1510,6 +1513,8 @@ struct RecordingDetail: View {
     @State private var targetStart: TimeInterval?
     @State private var targetEnd: TimeInterval?
     @State private var targetSpeaker: Int?
+    /// 窄窗口下把次要工具收进「更多」，先保住标题、页签和播放。
+    @State private var narrowTools = false
     
     var body: some View {
         VStack(spacing: 0) {
@@ -1543,33 +1548,12 @@ struct RecordingDetail: View {
                 .frame(maxWidth: 820, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            // 播放条固定在底部，文字稿从它上面滚过去
-            if recording.downloaded, !recording.textOnly, store.recState == .idle {
-                VStack(spacing: 8) {
-                    if !recording.marks.isEmpty {
-                        // 重点标记：点一个就从那一刻前两秒开始放
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(recording.marks, id: \.self) { m in
-                                    Button { store.play(recording.id, at: max(0, m - 2)) } label: {
-                                        Label(clock(m), systemImage: "flag.fill").font(.system(size: 12, weight: .medium).monospacedDigit())
-                                            .padding(.horizontal, 10).padding(.vertical, 4)
-                                            .foregroundStyle(Theme.accent)
-                                            .background(Theme.accent.opacity(0.1), in: .rect(cornerRadius: Theme.Radius.card))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("跳到这个重点标记。右键可以删掉")
-                                    .accessibilityLabel("重点标记 \(clock(m))")
-                                    .contextMenu { Button("删掉这个标记", role: .destructive) { store.removeMark(recording.id, m) } }
-                                }
-                            }
-                        }
-                    }
-                    PlayerBar(recording: recording)
+            // 播放条用 safeAreaInset 钉在滚动区底部：窗口再矮也占真实高度，
+            // 文字稿的最后一行能滚到它上面，不会被窗口底边裁掉。
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if recording.downloaded, !recording.textOnly, store.recState == .idle {
+                    playerArea
                 }
-                .padding(16)
-                .background(Theme.surface.opacity(0.9))
-                .overlay(alignment: .top) { Divider().overlay(Theme.warm200.opacity(0.6)) }
             }
         }
         .onAppear {
@@ -1577,11 +1561,40 @@ struct RecordingDetail: View {
             consumeTranscriptTarget()
         }
         .onChange(of: nav.pendingTranscriptTarget, initial: true) { _, _ in consumeTranscriptTarget() }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 760 } action: { narrowTools = $0 }
         .confirmationDialog("从录音豆里删除这条录音？", isPresented: Bindable(nav).confirmDeviceDelete) {
             Button("删除", role: .destructive) { store.deleteFromDevice(recording.id) }
         } message: {
             Text(recording.downloaded ? "这台 Mac 上已下载的副本会保留。" : "这条录音还没下载，删除后无法找回。")
         }
+    }
+
+    private var playerArea: some View {
+        VStack(spacing: 8) {
+            if !recording.marks.isEmpty {
+                // 重点标记：点一个就从那一刻前两秒开始放
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(recording.marks, id: \.self) { m in
+                            Button { store.play(recording.id, at: max(0, m - 2)) } label: {
+                                Label(clock(m), systemImage: "flag.fill").font(.system(size: 12, weight: .medium).monospacedDigit())
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .foregroundStyle(Theme.accent)
+                                    .background(Theme.accent.opacity(0.1), in: .rect(cornerRadius: Theme.Radius.card))
+                            }
+                            .buttonStyle(.plain)
+                            .help("跳到这个重点标记。右键可以删掉")
+                            .accessibilityLabel("重点标记 \(clock(m))")
+                            .contextMenu { Button("删掉这个标记", role: .destructive) { store.removeMark(recording.id, m) } }
+                        }
+                    }
+                }
+            }
+            PlayerBar(recording: recording)
+        }
+        .padding(16)
+        .background(Theme.surface.opacity(0.9))
+        .overlay(alignment: .top) { Divider().overlay(Theme.warm200.opacity(0.6)) }
     }
 
     /// 从人物页跳过来时，顶上留一条「返回某人」。
@@ -1665,6 +1678,25 @@ struct RecordingDetail: View {
     /// 右上角一排：重新整理、导出、星标、AI 起标题、更多、删除。
     private var tools: some View {
         HStack(spacing: 4) {
+            if narrowTools {
+                IconTool(recording.starred ? "star.fill" : "star", help: recording.starred ? String(localized: "取消星标") : String(localized: "标为星标"),
+                         tint: recording.starred ? Theme.accent : nil) { store.toggleStar(recording.id) }
+                IconMenu("ellipsis", help: String(localized: "更多")) {
+                    compactActions
+                    Divider()
+                    moreMenuItems
+                }
+                .disabled(store.stages[recording.id] != nil)
+                IconMenu("trash", help: String(localized: "删除"), danger: true) {
+                    deleteMenuItems
+                }
+            } else {
+                fullTools
+            }
+        }
+    }
+
+    @ViewBuilder private var fullTools: some View {
             if recording.downloaded, recording.transcript != nil {
                 IconTool("arrow.triangle.2.circlepath", help: String(localized: "用分析模型重新判断场景、整理纪要")) { store.process(recording.id) }
                     .disabled(store.stages[recording.id] != nil)
@@ -1687,52 +1719,75 @@ struct RecordingDetail: View {
             }
             if recording.downloaded {
                 IconMenu("ellipsis", help: String(localized: "更多")) {
-                    Menu("移到项目") { ProjectMenuItems(ids: [recording.id]) }
-                    Divider()
-                    Button("重新整理纪要") { store.process(recording.id) }.disabled(recording.transcript == nil)
-                    Button(store.polishing.contains(recording.id) ? "正在用 AI 润色文字稿…" : "用 AI 润色文字稿") {
-                        store.polishRecording(recording.id)
-                    }
-                    .disabled(recording.segments.isEmpty || !store.lightAnalysisAvailable || store.polishing.contains(recording.id) || store.stages[recording.id] != nil)
-                    Button("重新转写") { store.process(recording.id, retranscribe: true) }.disabled(recording.textOnly)
-                    if store.peopleDB != nil, !recording.textOnly {
-                    Divider()
-                    // 这条录音不参与「人物」：不再分人，也不进任何人的时间线与资料
-                    Toggle(isOn: Binding(get: { recording.peopleExcluded },
-                    set: { store.setPeopleExcluded(recordingID: recording.id, $0) })) {
-                    Label("排除出「人物」", systemImage: "person.slash")
-                    }
-                    }
-                    Button(store.settings.asrConfig == nil ? "交给云端重转（先在设置里配好云端转写）" : "交给云端重转") {
-                        store.process(recording.id, retranscribe: true, cloud: true)
-                    }
-                    .disabled(recording.textOnly || store.settings.asrConfig == nil || store.settings.engine == .cloud)
-                    if recording.isMaterial {
-                        Divider()
-                        Button("重新下载音频（保留笔记/字幕）") { store.redownloadMaterialAudio(recording.id) }
-                            .disabled(recording.source == nil || store.stages[recording.id] != nil)
-                        if store.hasVideo(recording.id) {
-                            Button("删掉画面（保留声音和文字稿）") { store.removeVideo(recording.id) }
-                        } else {
-                            Button(store.videoWorking.contains(recording.id) ? "正在下载画面…" : "下载画面（最高 720p）") { store.fetchVideo(recording.id) }
-                                .disabled(store.videoWorking.contains(recording.id) || recording.source == nil)
-                        }
-                    }
-                    Divider()
-                    if let source = recording.source, let url = URL(string: source) {
-                        Button("打开原链接") { NSWorkspace.shared.open(url) }
-                        Button("拷贝原链接") { copy(source) }
-                    }
-                    if !recording.textOnly && recording.downloaded { Button("在访达中显示音频") { store.reveal(recording.id) } }
-                    if let url = FeishuSync.shared.link(for: recording.id) { Button("在飞书妙记里打开") { NSWorkspace.shared.open(url) } }
+                    moreMenuItems
                 }
                 .disabled(store.stages[recording.id] != nil)
             }
             IconMenu("trash", help: String(localized: "删除"), danger: true) {
-                if recording.downloaded { Button("移到最近删除") { store.trashWithUndo([recording.id]) } }
-                if recording.onDevice { Button("从录音豆删除…") { nav.confirmDeviceDelete = true } }
+                deleteMenuItems
+            }
+    }
+
+    /// 窄窗口里原来的主按钮：重新整理、导出、AI 起标题。
+    @ViewBuilder private var compactActions: some View {
+        if recording.downloaded, recording.transcript != nil {
+            Button("用分析模型重新整理") { store.process(recording.id) }
+                .disabled(store.stages[recording.id] != nil)
+        }
+        if recording.downloaded {
+            Button("导出为 Markdown…") { store.exportMarkdown([recording]) }.disabled(!recording.isAnalyzed)
+            Button("拷贝文字稿") { copy(recording.transcript ?? "") }.disabled(recording.transcript == nil)
+        }
+        if recording.transcript != nil {
+            Button("让 AI 重新起标题") { store.retitle(recording.id) }
+                .disabled(!store.analysisAvailable || store.retitling.contains(recording.id))
+        }
+    }
+
+    @ViewBuilder private var moreMenuItems: some View {
+        Menu("移到项目") { ProjectMenuItems(ids: [recording.id]) }
+        Divider()
+        Button("重新整理纪要") { store.process(recording.id) }.disabled(recording.transcript == nil)
+        Button(store.polishing.contains(recording.id) ? "正在用 AI 润色文字稿…" : "用 AI 润色文字稿") {
+            store.polishRecording(recording.id)
+        }
+        .disabled(recording.segments.isEmpty || !store.lightAnalysisAvailable || store.polishing.contains(recording.id) || store.stages[recording.id] != nil)
+        Button("重新转写") { store.process(recording.id, retranscribe: true) }.disabled(recording.textOnly)
+        if store.peopleDB != nil, !recording.textOnly {
+            Divider()
+            // 这条录音不参与「人物」：不再分人，也不进任何人的时间线与资料
+            Toggle(isOn: Binding(get: { recording.peopleExcluded },
+                                 set: { store.setPeopleExcluded(recordingID: recording.id, $0) })) {
+                Label("排除出「人物」", systemImage: "person.slash")
             }
         }
+        Button(store.settings.asrConfig == nil ? "交给云端重转（先在设置里配好云端转写）" : "交给云端重转") {
+            store.process(recording.id, retranscribe: true, cloud: true)
+        }
+        .disabled(recording.textOnly || store.settings.asrConfig == nil || store.settings.engine == .cloud)
+        if recording.isMaterial {
+            Divider()
+            Button("重新下载音频（保留笔记/字幕）") { store.redownloadMaterialAudio(recording.id) }
+                .disabled(recording.source == nil || store.stages[recording.id] != nil)
+            if store.hasVideo(recording.id) {
+                Button("删掉画面（保留声音和文字稿）") { store.removeVideo(recording.id) }
+            } else {
+                Button(store.videoWorking.contains(recording.id) ? "正在下载画面…" : "下载画面（最高 720p）") { store.fetchVideo(recording.id) }
+                    .disabled(store.videoWorking.contains(recording.id) || recording.source == nil)
+            }
+        }
+        Divider()
+        if let source = recording.source, let url = URL(string: source) {
+            Button("打开原链接") { NSWorkspace.shared.open(url) }
+            Button("拷贝原链接") { copy(source) }
+        }
+        if !recording.textOnly && recording.downloaded { Button("在访达中显示音频") { store.reveal(recording.id) } }
+        if let url = FeishuSync.shared.link(for: recording.id) { Button("在飞书妙记里打开") { NSWorkspace.shared.open(url) } }
+    }
+
+    @ViewBuilder private var deleteMenuItems: some View {
+        if recording.downloaded { Button("移到最近删除") { store.trashWithUndo([recording.id]) } }
+        if recording.onDevice { Button("从录音豆删除…") { nav.confirmDeviceDelete = true } }
     }
 
     private var subtitle: String {
