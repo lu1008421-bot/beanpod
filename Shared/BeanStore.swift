@@ -330,6 +330,7 @@ final class BeanStore {
     /// 示例数据模式（启动参数 -demo）：用 BeanPod/Demo/Recordings 里的示例录音库，不连蓝牙、不开 MCP、不同步飞书。
     /// 给 README 截图用，不碰真实录音（示例库由 scripts/make-demo-library.py 生成）。
     nonisolated static let demo = CommandLine.arguments.contains("-demo")
+        || ProcessInfo.processInfo.environment["BEANPOD_DEMO"] == "1"
 
     /// 隔离数据根目录：启动参数 `-data-dir <绝对路径>`（优先）或环境变量 `BEANPOD_DATA_DIR`。
     /// 测试与自动化验收完全写入该目录（Recordings/、People/ 等都在其下），不碰正式库。优先级高于 `-demo`。
