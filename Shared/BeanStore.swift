@@ -150,6 +150,13 @@ final class BeanStore {
     /// library.json 的后台防抖写盘：主 actor 只做值快照，编码与原子写都在这条队列上。
     @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.beanpod.library-save", qos: .utility)
     @ObservationIgnored private var saveWork: DispatchWorkItem?
+    /// 哪一次编辑已经落盘；失败时保留最新待写数据，供顶部横幅和退出拦截使用。
+    private(set) var librarySave = LibrarySaveTracker()
+    var saveFailureMessage: String? {
+        if case .failed(let message) = librarySave.state { return message }
+        return nil
+    }
+    var hasUnsavedLibraryChanges: Bool { librarySave.hasUnsavedChanges }
     var queue: [UInt32] = []
     /// 每条录音当前处在流水线的哪一步；不在表里就是空闲。
     var stages: [UInt32: Stage] = [:] { didSet { trackStages(from: oldValue) } }
@@ -1308,22 +1315,65 @@ final class BeanStore {
     private struct LibraryWriteSpec: @unchecked Sendable {
         let recordings: [Recording]
         let url: URL
+        let generation: Int
+        let failFlag: URL?
+    }
+
+    nonisolated private static var qaSaveFailureFlag: URL? {
+        guard Bundle.main.bundleIdentifier == "com.andyhu.beanpod.qa", demo else { return nil }
+        return dataDir?.appendingPathComponent("FAIL_SAVE")
+    }
+
+    private struct LibraryWriteError: Error, Sendable {
+        let message: String
     }
 
     /// 明确非隔离的写盘代码：DispatchWorkItem 的闭包若继承 MainActor 隔离，会在后台队列上
     /// 触发 swift_task_checkIsolatedSwift 断言并崩溃。编码与原子写全部留在这条函数里。
-    nonisolated private static func writeLibrarySnapshot(_ spec: LibraryWriteSpec) {
-        let data = try? JSONEncoder().encode(spec.recordings)
-        try? data?.write(to: spec.url, options: .atomic)
+    nonisolated private static func writeLibrarySnapshot(_ spec: LibraryWriteSpec) throws(LibraryWriteError) {
+        // QA 故障注入只在带 -data-dir 的测试进程生效：在数据根放 FAIL_SAVE 即拦截写盘。
+        if let failFlag = spec.failFlag, FileManager.default.fileExists(atPath: failFlag.path) {
+            throw LibraryWriteError(message: "测试注入：磁盘写入被拦截")
+        }
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(spec.recordings)
+        } catch {
+            throw LibraryWriteError(message: "无法编码录音库（错误代码 \((error as NSError).code)）")
+        }
+        do {
+            try data.write(to: spec.url, options: .atomic)
+        } catch {
+            throw LibraryWriteError(message: "无法写入录音库（错误代码 \((error as NSError).code)）")
+        }
     }
 
     /// 关键点：闭包必须在非隔离函数内部创建，才不会被推断成 MainActor 隔离。
-    nonisolated private static func makeLibraryWriteWork(_ spec: LibraryWriteSpec) -> DispatchWorkItem {
-        DispatchWorkItem { writeLibrarySnapshot(spec) }
+    nonisolated private static func makeLibraryWriteWork(
+        _ spec: LibraryWriteSpec,
+        completion: @escaping @Sendable (Int, String?) -> Void
+    ) -> DispatchWorkItem {
+        DispatchWorkItem {
+            let message: String?
+            do {
+                try writeLibrarySnapshot(spec)
+                message = nil
+            } catch {
+                message = error.message
+            }
+            DispatchQueue.main.async { completion(spec.generation, message) }
+        }
     }
 
-    nonisolated private static func writeLibrarySync(_ spec: LibraryWriteSpec, on queue: DispatchQueue) {
-        queue.sync { writeLibrarySnapshot(spec) }
+    nonisolated private static func writeLibrarySync(_ spec: LibraryWriteSpec, on queue: DispatchQueue) -> LibraryWriteError? {
+        queue.sync {
+            do {
+                try writeLibrarySnapshot(spec)
+                return nil
+            } catch {
+                return error
+            }
+        }
     }
 
     nonisolated private static func writeUsageLedgerAsync(_ entries: [LLMUsageEntry], to url: URL, on queue: DispatchQueue) {
@@ -1335,21 +1385,60 @@ final class BeanStore {
     /// 已先把单条体量压缩 80%+，保持单文件零风险。
     func saveLibrary() {
         guard startupUpgradeError == nil else { return }
-        let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)
-        // 旧 work 取消后不会再执行，串行队列保证同一时刻只有一次写盘，无需跨线程读 generation。
+        scheduleLibraryWrite(after: 0.3)
+    }
+
+    private func scheduleLibraryWrite(after delay: TimeInterval) {
+        let generation = librarySave.schedule()
+        let spec = LibraryWriteSpec(
+            recordings: recordings.filter(\.downloaded),
+            url: libraryURL,
+            generation: generation,
+            failFlag: Self.qaSaveFailureFlag
+        )
         saveWork?.cancel()
-        let work = Self.makeLibraryWriteWork(spec)
+        let work = Self.makeLibraryWriteWork(spec) { [weak self] generation, message in
+            Task { @MainActor in
+                self?.finishLibraryWrite(generation: generation, message: message)
+            }
+        }
         saveWork = work
-        saveQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+        saveQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func finishLibraryWrite(generation: Int, message: String?) {
+        let wasFailed = saveFailureMessage != nil
+        librarySave.record(generation: generation, error: message)
+        if let message = saveFailureMessage {
+            if !wasFailed { addLog("录音库保存失败：\(message)") }
+        } else if wasFailed, saveFailureMessage == nil {
+            addLog("录音库保存已恢复")
+        }
+    }
+
+    /// 顶部横幅的重试入口：不等防抖，立即把当前最新状态写一次。
+    func retrySaveLibrary() {
+        guard startupUpgradeError == nil else { return }
+        scheduleLibraryWrite(after: 0)
     }
 
     /// App 退出前强制同步落盘，保证最后 300 ms 内的修改不丢。
-    func flushLibrarySync() {
-        guard startupUpgradeError == nil else { return }
+    @discardableResult
+    func flushLibrarySync() -> Bool {
+        guard startupUpgradeError == nil, hasUnsavedLibraryChanges else { return true }
         saveWork?.cancel()
         saveWork = nil
-        let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)
-        Self.writeLibrarySync(spec, on: saveQueue)
+        let generation = librarySave.schedule()
+        let spec = LibraryWriteSpec(
+            recordings: recordings.filter(\.downloaded),
+            url: libraryURL,
+            generation: generation,
+            failFlag: Self.qaSaveFailureFlag
+        )
+        let failure = Self.writeLibrarySync(spec, on: saveQueue)
+        librarySave.record(generation: generation, error: failure?.message)
+        if let failure { addLog("退出前保存失败：\(failure.message)") }
+        return failure == nil
     }
 
     func rename(_ id: UInt32, to title: String) {

@@ -281,6 +281,29 @@ struct RootView: View {
         }
         .sheet(isPresented: $nav.welcomeOpen) { WelcomeView() }
         .modifier(ProjectDialogs())
+        .overlay(alignment: .top) {
+            if let message = store.saveFailureMessage {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title3).foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("录音库没有保存成功").font(.callout.weight(.semibold))
+                        Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
+                    Button("重试保存") { store.retrySaveLibrary() }
+                        .buttonStyle(.borderedProminent).tint(Theme.accent)
+                        .help("立即把当前录音、字幕和人物关联写回磁盘")
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .glassEffect(.regular, in: .rect(cornerRadius: Theme.Radius.panel))
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(20)
+            }
+        }
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.saveFailureMessage)
         .onAppear {
             if !UserDefaults.standard.bool(forKey: "welcomed"), store.recordings.isEmpty { nav.welcomeOpen = true }
             if BeanStore.dataDir != nil,

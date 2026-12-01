@@ -10,6 +10,7 @@ struct BeanPodApp: App {
     @State private var renoise = RenoiseSetup()
     @State private var clipboard = ClipboardWatch()
     @State private var notch = NotchPanel()
+    @NSApplicationDelegateAdaptor(AppQuitGuard.self) private var quitGuard
     @Environment(\.openWindow) private var openWindow
     @Environment(\.scenePhase) private var scenePhase
 
@@ -20,6 +21,8 @@ struct BeanPodApp: App {
             } else {
                 RootView()
                     .environment(store).environment(nav).environment(dictation).environment(connector).environment(maker).environment(renoise).environment(clipboard)
+                    .onAppear { quitGuard.store = store }
+                    .onDisappear { store.flushLibrarySync() }
                     .task { dictation.attach(store) }
                     .task { await maker.watch(store) }   // 接着跟上次交给 Claude 还没做完的视频
                     .task { notch.attach(store) }        // 刘海快捷面板
