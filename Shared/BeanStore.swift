@@ -1338,21 +1338,22 @@ final class BeanStore {
 
     /// 明确非隔离的写盘代码：DispatchWorkItem 的闭包若继承 MainActor 隔离，会在后台队列上
     /// 触发 swift_task_checkIsolatedSwift 断言并崩溃。编码与原子写全部留在这条函数里。
-    nonisolated private static func writeLibrarySnapshot(_ spec: LibraryWriteSpec) throws(LibraryWriteError) {
+    nonisolated private static func writeLibrarySnapshot(_ spec: LibraryWriteSpec) -> LibraryWriteError? {
         // QA 故障注入只在带 -data-dir 的测试进程生效：在数据根放 FAIL_SAVE 即拦截写盘。
         if let failFlag = spec.failFlag, FileManager.default.fileExists(atPath: failFlag.path) {
-            throw LibraryWriteError(message: "测试注入：磁盘写入被拦截")
+            return LibraryWriteError(message: "测试注入：磁盘写入被拦截")
         }
         let data: Data
         do {
             data = try JSONEncoder().encode(spec.recordings)
         } catch {
-            throw LibraryWriteError(message: "无法编码录音库（错误代码 \((error as NSError).code)）")
+            return LibraryWriteError(message: "无法编码录音库（错误代码 \((error as NSError).code)）")
         }
         do {
             try data.write(to: spec.url, options: .atomic)
+            return nil
         } catch {
-            throw LibraryWriteError(message: "无法写入录音库（错误代码 \((error as NSError).code)）")
+            return LibraryWriteError(message: "无法写入录音库（错误代码 \((error as NSError).code)）")
         }
     }
 
@@ -1362,26 +1363,13 @@ final class BeanStore {
         completion: @escaping @Sendable (Int, String?) -> Void
     ) -> DispatchWorkItem {
         DispatchWorkItem {
-            let message: String?
-            do {
-                try writeLibrarySnapshot(spec)
-                message = nil
-            } catch {
-                message = error.message
-            }
+            let message = writeLibrarySnapshot(spec)?.message
             DispatchQueue.main.async { completion(spec.generation, message) }
         }
     }
 
     nonisolated private static func writeLibrarySync(_ spec: LibraryWriteSpec, on queue: DispatchQueue) -> LibraryWriteError? {
-        queue.sync {
-            do {
-                try writeLibrarySnapshot(spec)
-                return nil
-            } catch {
-                return error
-            }
-        }
+        queue.sync { writeLibrarySnapshot(spec) }
     }
 
     nonisolated private static func writeUsageLedgerAsync(_ entries: [LLMUsageEntry], to url: URL, on queue: DispatchQueue) {
