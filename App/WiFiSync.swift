@@ -289,31 +289,31 @@ extension BeanStore {
     private func pullAll(_ ids: [UInt32], ip: String, port: Int, session: CryptoSession,
                          note: (String) -> Void) async -> (String?, [UInt32], Bool) {
         var stored: [UInt32] = []
-        var socket: WiFiSocket?
         var failure: String?
         var cancelled = false
         let pinger = WiFiPinger(host: ip)
         pinger.start()
+        let connection = WiFiConnection(factory: NetworkWiFiSocketFactory(), host: ip, port: port,
+                                        tls: true, timeout: 4)
         defer {
-            socket?.close()
+            connection.close()
             pinger.stop()
         }
-        func connect() async -> String? {
-            socket?.close()
-            socket = nil
-            var err: String?
-            for attempt in 1...5 {
-                let t = Date.now
-                let s = WiFiSocket()
-                err = await s.connect(host: ip, port: port, tls: true, timeout: 4)
-                note("第 \(attempt) 次连接：\(err ?? "连上了")，用了 \(String(format: "%.1f", Date.now.timeIntervalSince(t))) 秒")
-                if err == nil { socket = s; return nil }
-                s.close()
-                try? await Task.sleep(for: .milliseconds(500))
+        /// 建链并把每次尝试写进日志；返回失败原因。
+        func connect(reconnecting: Bool) async -> String? {
+            let report = await connection.connect()
+            for attempt in report.attempts {
+                note("第 \(attempt.number) 次连接：\(attempt.error ?? "连上了")，用了 \(String(format: "%.1f", attempt.millis / 1000)) 秒")
             }
-            return err
+            if let error = report.error { return error }
+            if reconnecting {
+                note("第 \(connection.reconnectsUsed) 次重连完成：已新建连接")
+            }
+            return nil
         }
-        if let err = await connect() { return (String(localized: "连不上录音豆（\(err)）"), stored, false) }
+        if let err = await connect(reconnecting: false) {
+            return (String(localized: "连不上录音豆（\(err)）"), stored, false)
+        }
 
         for (n, id) in ids.enumerated() {
             if wifiCancelRequested { cancelled = true; break }
@@ -357,28 +357,33 @@ extension BeanStore {
             let expectedGuess = state.transfer.expectedBytes ?? remote.expectedBytes ?? 0
             pull = PullProgress(id: id, received: state.transfer.progressBytes, expected: expectedGuess)
             var lastShown = Date.distantPast
-            var reconnects = 0
+            var attemptsStarted = 0
             var done = false
             var skip = false
             var lastFailure: String?
 
             attempt: while !done, !skip {
                 if wifiCancelRequested { cancelled = true; break }
-                if socket == nil, let err = await connect() {
-                    lastFailure = String(localized: "重连不上录音豆（\(err)）")
-                    break
+                // 断线后 WiFiConnection 已经丢掉旧 socket；这里必须重新建链，不能复用已关闭的连接。
+                if !connection.isConnected {
+                    if let err = await connect(reconnecting: attemptsStarted > 0) {
+                        lastFailure = String(localized: "重连不上录音豆（\(err)）")
+                        break
+                    }
+                    attemptsStarted += 1
                 }
-                guard let s = socket else { lastFailure = String(localized: "连接断了"); break }
+                guard let s = connection.socket else { lastFailure = String(localized: "连接断了"); break }
                 var headSeen = false
                 var decryptor: FileDecryptor?
                 var cut: String?
                 var frameBuffer: [UInt8] = []
                 let asked = Date.now
                 s.setIdleLimit(10)
-                s.sendText(Command.wifiPullText(id, offset: state.requestOffsetUnits))
+                // 偏移只从已收下的连续片来；重连后也用它，接着断点传。
+                connection.request(fileID: id, contiguousSlices: state.transfer.coverage.contiguousCount)
                 receive: while true {
                     if wifiCancelRequested { cancelled = true; break receive }
-                    switch await s.next() {
+                    switch await connection.next() {
                     case .text(let t):
                         note("\(id)：收到文本 \(t.prefix(60))")
                     case .closed(let why):
@@ -498,13 +503,13 @@ extension BeanStore {
                     }
                 }
                 if done || skip || cancelled { break attempt }
-                reconnects += 1
-                recovery = "wifiReconnect"
-                note("\(id)：连接断了（\(cut ?? "未知")），已收 \(state.transfer.progressBytes) 字节，第 \(reconnects) 次重连")
-                guard reconnects <= 2 else {
+                // 断线：socket 已被 WiFiConnection 关掉并丢弃。先落检查点，再决定还要不要重连。
+                guard connection.beginReconnect() else {
                     lastFailure = String(localized: "连接反复中断")
                     break
                 }
+                recovery = "wifiReconnect"
+                note("\(id)：连接断了（\(cut ?? "未知")），已收 \(state.transfer.progressBytes) 字节，准备第 \(connection.reconnectsUsed) 次重连")
                 if !(await state.persist(store: transferStore, deviceID: device,
                                          durationMs: remote.durationMs, createdAt: t0)) {
                     lastFailure = String(localized: "检查点写入失败")
@@ -557,7 +562,7 @@ extension BeanStore {
             try? await Task.sleep(for: .milliseconds(600))
             wifi?.phase = .transferring
         }
-        socket?.sendText("FINISH")
+        connection.sendText("FINISH")
         try? await Task.sleep(for: .milliseconds(400))
         return (failure, stored, cancelled)
     }
@@ -670,10 +675,6 @@ private final class WiFiFileState {
         persistedBytes = stored?.data.count ?? 0
     }
 
-    var requestOffsetUnits: UInt32 {
-        CrossChannelPlan(contiguousSlices: transfer.coverage.contiguousCount).offsetUnits
-    }
-
     func persist(store: TransferStore, deviceID: String, durationMs: UInt32?,
                  createdAt: Date) async -> Bool {
         let contiguous = transfer.coverage.contiguousData
@@ -730,8 +731,8 @@ private final class WiFiFileState {
 }
 
 /// 一条到录音豆热点的 WebSocket。只走 Wi‑Fi 接口、不走系统代理。
-nonisolated final class WiFiSocket: @unchecked Sendable {
-    enum Event: Sendable { case text(String), binary(Data), closed(String) }
+nonisolated final class WiFiSocket: WiFiSocketTransport, @unchecked Sendable {
+    typealias Event = WiFiSocketEvent
 
     private var pending: [Event] = []
     private var waiter: CheckedContinuation<Event, Never>?
@@ -857,6 +858,18 @@ nonisolated final class WiFiSocket: @unchecked Sendable {
             self.timer?.cancel(); self.timer = nil
             self.conn?.cancel()
         }
+    }
+}
+
+/// 生产用的 socket 工厂：每次 connect 都新建一条 NWConnection。
+nonisolated struct NetworkWiFiSocketFactory: WiFiSocketFactory {
+    func connect(host: String, port: Int, tls: Bool, timeout: TimeInterval) async -> WiFiConnectResult {
+        let socket = WiFiSocket()
+        if let error = await socket.connect(host: host, port: port, tls: tls, timeout: timeout) {
+            socket.close()
+            return .failed(error)
+        }
+        return .connected(socket)
     }
 }
 

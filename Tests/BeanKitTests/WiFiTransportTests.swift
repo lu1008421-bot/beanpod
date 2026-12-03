@@ -1,0 +1,223 @@
+import Foundation
+import Testing
+@testable import BeanKit
+
+// MARK: - 假 socket / 假工厂
+
+private final class FakeSocket: WiFiSocketTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [WiFiSocketEvent]
+    private var sent: [String] = []
+    private var closes = 0
+    private var idleLimits: [Double] = []
+
+    init(_ events: [WiFiSocketEvent]) {
+        self.events = events
+    }
+
+    func next() async -> WiFiSocketEvent {
+        lock.withLock {
+            guard !events.isEmpty else { return .closed("脚本用完") }
+            return events.removeFirst()
+        }
+    }
+
+    func sendText(_ text: String) {
+        lock.withLock { sent.append(text) }
+    }
+
+    func setIdleLimit(_ seconds: Double) {
+        lock.withLock { idleLimits.append(seconds) }
+    }
+
+    func close() {
+        lock.withLock { closes += 1 }
+    }
+
+    var sentTexts: [String] {
+        lock.withLock { sent }
+    }
+
+    var closeCount: Int {
+        lock.withLock { closes }
+    }
+}
+
+private final class FakeFactory: WiFiSocketFactory, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sockets: [FakeSocket]
+    private var made: [FakeSocket] = []
+    private var attempts = 0
+
+    init(_ sockets: [FakeSocket]) {
+        self.sockets = sockets
+    }
+
+    func connect(host: String, port: Int, tls: Bool, timeout: TimeInterval) async -> WiFiConnectResult {
+        lock.withLock {
+            attempts += 1
+            guard !sockets.isEmpty else { return .failed("没有更多假 socket") }
+            let socket = sockets.removeFirst()
+            made.append(socket)
+            return .connected(socket)
+        }
+    }
+
+    /// 工厂被调用的次数（含失败）。
+    var createdCount: Int {
+        lock.withLock { attempts }
+    }
+
+    var madeSockets: [FakeSocket] {
+        lock.withLock { made }
+    }
+}
+
+// MARK: - 合成帧
+
+private func headPacket(fileID: UInt32, sizeUnits: UInt32) -> Packet {
+    var payload = le32(fileID) + le32(sizeUnits)
+    payload += [UInt8](repeating: 7, count: 16)
+    payload += [UInt8](repeating: 9, count: 46)
+    payload += [UInt8](repeating: 3, count: 16)
+    payload += [0]
+    return Packet(raw: reply(0x1A, 0x07, payload))
+}
+
+private func slicePacket(sequence: UInt32, fill: UInt8) -> Packet {
+    let payload = le32(sequence) + [0] + [UInt8](repeating: fill, count: Slice.dataSize) + [0]
+    return Packet(raw: reply(0x1A, 0x08, payload))
+}
+
+private let generation = TransferGeneration(connection: 1, task: 42)
+
+@Suite("Wi-Fi 断线重连")
+struct WiFiTransportTests {
+    @Test("断线后旧 socket 被关闭并丢弃，下一次 connect 真的新建连接")
+    func disconnectDropsSocketAndNextConnectCreatesNewOne() async throws {
+        let first = FakeSocket([.binary(Data([1, 2, 3])), .closed("热点断开")])
+        let second = FakeSocket([.text("hello")])
+        let factory = FakeFactory([first, second])
+        let connection = WiFiConnection(factory: factory, host: "10.0.0.1", port: 9_000,
+                                        tls: true, timeout: 1)
+
+        let initial = await connection.connect(maxAttempts: 1)
+        #expect(initial.connected)
+        #expect(factory.createdCount == 1)
+        #expect(connection.isConnected)
+
+        if case .binary = await connection.next() {} else { Issue.record("第一条应是数据") }
+        // 读到断线的那一刻就要关掉并丢掉旧 socket；否则下一轮会一直读到 .closed。
+        if case .closed = await connection.next() {} else { Issue.record("第二条应是断线") }
+        #expect(!connection.isConnected)
+        #expect(first.closeCount == 1)
+
+        let reconnect = await connection.connect(maxAttempts: 1)
+        #expect(reconnect.connected)
+        #expect(factory.createdCount == 2)
+        #expect(factory.madeSockets.count == 2)
+        #expect(factory.madeSockets[1] === second)
+
+        // 已经连着的时候不会再建链。
+        _ = await connection.connect(maxAttempts: 1)
+        #expect(factory.createdCount == 2)
+        connection.close()
+    }
+
+    @Test("第一次连接中途断开后，第二条连接从持久断点续传")
+    func reconnectResumesFromPersistedCheckpoint() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wifi-transport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TransferStore(root: root)
+        let device = "dev"
+        let fileID: UInt32 = 42
+        let totalSlices: UInt32 = 20
+        let persisted: UInt32 = 10
+        let expectedBytes = Int(totalSlices) * Slice.dataSize
+
+        // 上次断线时落盘的 10 片，内容按序号填充，便于逐字节核对。
+        let audio = (0..<Int(persisted)).flatMap { sequence in
+            [UInt8](repeating: UInt8(sequence), count: Slice.dataSize)
+        }
+        _ = try await store.writeCheckpoint(CheckpointUpdate(
+            deviceID: device, fileID: fileID,
+            expectedBytes: expectedBytes, expectedSlices: totalSlices,
+            durationMs: 400, createdAt: .now,
+            startOffset: 0, contiguousSlices: persisted, newBytes: Data(audio)
+        ))
+        let stored = try #require(await store.load(deviceID: device, fileID: fileID))
+
+        var transfer = FileTransfer(fileID: fileID, expectedBytes: expectedBytes,
+                                    generation: generation,
+                                    resumingFrom: [UInt8](stored.data))
+        #expect(transfer.resumedFromCheckpoint)
+        #expect(transfer.coverage.contiguousCount == persisted)
+        transfer.beginAttempt(transfer.generation)
+        _ = transfer.acceptHead(FileHead(packet: headPacket(fileID: fileID, sizeUnits: totalSlices * 166))!,
+                                statusCode: 0, keyAvailable: true, generation: transfer.generation)
+
+        // 第一条连接：又收了 2 片，然后断线。
+        let first = FakeSocket([
+            .binary(Data([1])), .closed("Wi-Fi 抖动"),
+        ])
+        let second = FakeSocket([.text("ok")])
+        let factory = FakeFactory([first, second])
+        let connection = WiFiConnection(factory: factory, host: "10.0.0.1", port: 9_000,
+                                        tls: true, timeout: 1)
+        _ = await connection.connect(maxAttempts: 1)
+        connection.request(fileID: fileID, contiguousSlices: transfer.coverage.contiguousCount)
+        for sequence in persisted..<(persisted + 2) {
+            let fill = UInt8(sequence)
+            for slice in Slice.parse(slicePacket(sequence: sequence, fill: fill)) {
+                #expect(transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.data,
+                                             generation: transfer.generation)
+                    == .accepted(sequence: sequence))
+            }
+        }
+        // 先消耗数据事件，再读到断线；断线会关掉并丢弃这条 socket。
+        _ = await connection.next()
+        if case .closed = await connection.next() {} else { Issue.record("第二条应是断线") }
+        #expect(!connection.isConnected)
+        #expect(transfer.coverage.contiguousCount == 12)
+
+        // 第二条连接：请求偏移必须来自连续覆盖（12 片 → 退回 3 片 = 第 9 片）。
+        let report = await connection.connect(maxAttempts: 1)
+        #expect(report.connected)
+        #expect(factory.createdCount == 2)
+        connection.request(fileID: fileID, contiguousSlices: transfer.coverage.contiguousCount)
+        let expectedOffset = UInt32(9 * 166)
+        #expect(second.sentTexts.last == Command.wifiPullText(fileID, offset: expectedOffset))
+
+        // 设备按重叠偏移重发第 9 片起的内容：重叠片是 duplicate，其余推进到收齐。
+        for sequence in 9..<totalSlices {
+            let fill = UInt8(sequence)
+            for slice in Slice.parse(slicePacket(sequence: sequence, fill: fill)) {
+                let acceptance = transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.data,
+                                                      generation: transfer.generation)
+                if sequence < 12 {
+                    #expect(acceptance == .duplicate(sequence: sequence))
+                } else {
+                    #expect(acceptance == .accepted(sequence: sequence))
+                }
+            }
+        }
+        #expect(transfer.acceptEnd(fileID: fileID, durationMs: 400,
+                                   generation: transfer.generation) == .matched)
+        #expect(transfer.readiness == .ready(slices: totalSlices))
+
+        // 前 10 片仍是最初落盘的内容，没有因为重连被覆盖。
+        #expect(Array(transfer.coverage.contiguousData.prefix(audio.count)) == audio)
+        connection.close()
+    }
+
+    @Test("一个文件最多重连两次，预算用尽后停下")
+    func reconnectBudgetIsBounded() {
+        let connection = WiFiConnection(factory: FakeFactory([]), host: "h", port: 1, tls: true, timeout: 1)
+        #expect(connection.beginReconnect())
+        #expect(connection.beginReconnect())
+        #expect(!connection.beginReconnect())
+        #expect(connection.reconnectsUsed == WiFiConnection.maximumReconnects)
+    }
+}
