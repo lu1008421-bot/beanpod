@@ -363,6 +363,13 @@ final class BeanStore {
     let card = CardSync()
     @ObservationIgnored private var crypto = CryptoSession()
     @ObservationIgnored private var job: PullJob?
+    /// 连接、任务、续传尝试的代次：异步解析回主线程时用它挡住旧任务的数据。
+    @ObservationIgnored private var connectionGeneration: UInt32 = 0
+    @ObservationIgnored private var taskGeneration: UInt32 = 0
+    /// 已派到接收队列、还没回主线程的包数。停顿观察先看它，不把排队当成传完。
+    @ObservationIgnored private var assemblyBacklog = 0
+    /// 上一条没有正常收完：换文件前先让设备停下，再请求新文件。
+    @ObservationIgnored private var stopBeforeNextPull = false
     @ObservationIgnored private var listPages: [RemoteFile] = []
     @ObservationIgnored private var listPage = 0
     @ObservationIgnored private var activeFileID: UInt32 = 0
@@ -388,21 +395,12 @@ final class BeanStore {
     #endif
 
     private struct PullJob {
-        let id: UInt32
-        var expected: Int
-        let started = Date.now
+        var transfer: FileTransfer
         var decryptor: FileDecryptor?
-        var encrypted = false
-        var data = Data()
-        var packets = 0
-        var lastActivity = Date()
-        /// 续传了几次，以及上次续传时已经收到多少，用来判断续传还有没有进展。
-        var resumes = 0
-        var sizeAtResume = 0
+        let started = Date.now
         /// 带标记的切片序号：录音时在录音豆上按过标记键的位置。
         var marks: Set<UInt32> = []
-        /// 没等到数据时已经重新要过一次了。
-        var retried = false
+        var id: UInt32 { transfer.fileID }
     }
 
     /// 示例数据模式（启动参数 -demo）：用 BeanPod/Demo/Recordings 里的示例录音库，不连蓝牙、不开 MCP、不同步飞书。
@@ -535,16 +533,12 @@ final class BeanStore {
     func haltBLEDownloads() -> Bool {
         let active = job != nil
         cancelDownloads()
-        if active { ble.send(Command.stopTransfer()) }
         return active
     }
     /// 把一条录音从下载里拿掉：排着队的取消排队，正在传的停下。
     func dropFromDownloads(_ id: UInt32) {
         queue.removeAll { $0 == id }
-        if job?.id == id {
-            ble.send(Command.stopTransfer())
-            failPull(id, nil)
-        }
+        if job?.id == id { cancelPull(id) }
     }
     /// 这条录音是不是在排队等下载（蓝牙的队列，或者这一次快传里还没轮到的）。
     func isQueued(_ id: UInt32) -> Bool {
@@ -561,7 +555,9 @@ final class BeanStore {
         if old == .ready, new != .ready, wifi == nil { toast("wifi.slash", String(localized: "录音豆已断开")) }
         poller?.cancel()
         guard new == .ready else {
-            if let job { failPull(job.id, String(localized: "连接断开，下载中断")) }
+            connectionGeneration &+= 1
+            // 正在保存时不打断：文件已经收齐，落盘不依赖蓝牙。
+            if let job, !job.transfer.state.isSaving { failPull(job.id, String(localized: "连接断开，下载中断")) }
             // 录音中断线：实时字幕收个尾关掉。不关的话它会一直挂着，以后每次录音都开不起来
             if liveActive { Task { await endLiveTranscript() } }
             queue.removeAll()
@@ -574,6 +570,7 @@ final class BeanStore {
             return
         }
         if let name = ble.connectedName, !name.isEmpty { deviceName = name }
+        connectionGeneration &+= 1
         crypto = CryptoSession()
         syncOnConnect = settings.autoDownload || wifiFallback
         reportOnConnect = !wifiFallback
@@ -938,77 +935,127 @@ final class BeanStore {
             }
             live = l
         case (0x1A, 0x07):
-            guard var j = job else { return }
-            j.lastActivity = .now
-            if let head = FileHead(packet: p) {
-                if let bytes = head.audioBytes { j.expected = bytes }
-                j.encrypted = true
-                j.decryptor = crypto.fileDecryptor(head: head)
+            guard var j = job, let head = FileHead(packet: p) else { return }
+            let code = p.raw.count > 95 ? p.raw[95] : 0
+            let decryptor = crypto.fileDecryptor(head: head)
+            let generation = j.transfer.generation
+            switch j.transfer.acceptHead(head, statusCode: code, keyAvailable: decryptor != nil,
+                                         generation: generation) {
+            case .accepted:
+                j.decryptor = decryptor
+                job = j
+                addLog("收到文件头：文件 \(head.fileID)，预期 \(j.transfer.expectedBytes.map(String.init) ?? "未知") 字节")
+            case .mismatchedFile(let expected, let got):
+                job = j
+                failPull(expected, String(localized: "设备回的文件不是这一条（回的是 \(got)）。为避免把别的录音拼进来，这次先停下，请重试。"),
+                         failure: .fileHeadMismatch(expected: expected, got: got))
+            case .rejected(let code):
+                job = j
+                failPull(j.id, String(localized: "录音豆没打开这条录音（错误码 \(code)）。它可能还在录、已经被别的设备同步走或读不了，刷新列表后再试。"),
+                         failure: .fileHeadRejected(code: code))
+            case .keyNotReady:
+                job = j
+                failPull(j.id, String(localized: "这条录音的文件密钥没解开。请断开重连后再试。"), failure: .keyNotReady)
+            case .staleGeneration:
+                addLog("忽略旧任务的文件头：\(head.fileID)")
             }
-            job = j
-            if j.encrypted, j.decryptor == nil { failPull(j.id, String(localized: "这条录音是加密的，但密钥没协商成功。请断开重连后再试。")) }
         case (0x1A, 0x08), (0x1A, 0x12):
             guard let j = job else { return }
-            let expectedID = j.id, decryptor = j.decryptor, packet = p
+            let expectedID = j.id, generation = j.transfer.generation, decryptor = j.decryptor
+            let packet = p
+            assemblyBacklog += 1
             // 解析 + AES 解密移出主 actor；只有合并后的字节和节流后的进度回到界面。
             pullQueue.async { [weak self] in
                 var marks: Set<UInt32> = []
-                var slices: [(offset: Int, bytes: [UInt8])] = []
+                var slices: [(sequence: UInt32, bytes: [UInt8])] = []
                 for s in Slice.parse(packet) {
                     if s.marked { marks.insert(s.sequence) }
-                    guard s.offset < 512 * 1024 * 1024 else { continue }
-                    slices.append((s.offset, decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data))
+                    slices.append((s.sequence, decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data))
                 }
                 let rawCount = packet.raw.count
                 Task { @MainActor [weak self] in
-                    guard let self, var cur = self.job, cur.id == expectedID else { return }
-                    cur.packets += 1
-                    for m in marks { cur.marks.insert(m) }
+                    guard let self else { return }
+                    self.assemblyBacklog = max(0, self.assemblyBacklog - 1)
+                    // 代次不一致说明这是旧任务/旧尝试的回调，不能写进当前任务。
+                    guard var cur = self.job, cur.id == expectedID,
+                          cur.transfer.generation == generation else { return }
+                    var accepted = 0
                     for slice in slices {
-                        // 按序号落位：丢包处留空，重传的覆盖原位置
-                        if slice.offset > cur.data.count { cur.data.append(Data(count: slice.offset - cur.data.count)) }
-                        if slice.offset == cur.data.count { cur.data.append(contentsOf: slice.bytes) }
-                        else {
-                            cur.data.replaceSubrange(slice.offset..<min(slice.offset + slice.bytes.count, cur.data.count),
-                                                     with: slice.bytes.prefix(cur.data.count - slice.offset))
+                        switch cur.transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.bytes,
+                                                       generation: generation) {
+                        case .accepted: accepted += 1
+                        case .duplicate: break
+                        case .conflict(let sequence):
+                            self.addLog("切片 #\(sequence) 重复但内容不同，保留先到的那片")
+                        case .outOfRange(let sequence):
+                            self.addLog("拒收超出当前文件范围的切片 #\(sequence)")
+                        case .notReady:
+                            self.addLog("文件头/密钥还没就绪，丢弃这包的 \(slices.count) 片")
+                            return
+                        case .staleGeneration:
+                            return
                         }
                     }
-                    cur.lastActivity = .now
+                    for m in marks { cur.marks.insert(m) }
                     self.job = cur
                     let now = Date.now
                     if now.timeIntervalSince(self.lastPullPublish) >= 0.25 {
                         self.lastPullPublish = now
-                        self.pull = PullProgress(id: cur.id, received: cur.data.count, expected: cur.expected)
+                        self.pull = PullProgress(id: cur.id, received: cur.transfer.progressBytes,
+                                                 expected: cur.transfer.expectedBytes ?? 0)
                     }
                     if now.timeIntervalSince(self.lastSliceLog) >= 0.25 {
                         self.lastSliceLog = now
-                        self.addLog("← 切片包 #\(cur.packets) 长 \(rawCount)：\(packet.raw.prefix(40).hex)")
+                        self.addLog("← 切片包 #\(cur.transfer.packetCount) 长 \(rawCount)，连续覆盖 \(cur.transfer.coverage.contiguousCount) 片，新收 \(accepted) 片")
                     }
-                    if cur.expected > 0, cur.data.count >= cur.expected { self.finishPull() }
+                    // 只有「从 0 起连续 + 本条的结束通知已核对」才算收齐。
+                    if case .ready = cur.transfer.readiness { self.finishPull() }
                 }
             }
         case (0x1A, 0x0A):
             // 排在切片队列后面：确保「传完了」不会抢在前面的切片合并之前执行。
             pullQueue.async { [weak self] in
-                Task { @MainActor [weak self] in self?.completeTransfer() }
+                Task { @MainActor [weak self] in self?.handleFileDone(p) }
             }
         default:
             break
         }
     }
 
-    /// 设备说传完了：中途暂停过的录音没拿全就从断点接着要，直到拿全或续传不再有新数据。
-    private func completeTransfer() {
+    /// 结束通知必须带当前文件的编号。任意 1A/0A 帧都不能结束当前任务：
+    /// 文件编号为 0、别的文件、或者文件头还没到，都只是上一条的回声。
+    private func handleFileDone(_ p: Packet) {
         guard var j = job else { return }
-        if j.expected > 0, Double(j.data.count) < Double(j.expected) * 0.98, j.data.count > j.sizeAtResume, j.resumes < 200 {
-            j.resumes += 1
-            j.sizeAtResume = j.data.count
-            j.lastActivity = .now
+        let doneID = p.raw.count >= 18 ? p.raw.u32le(14) : 0
+        let durationMs = p.raw.count >= 14 ? p.raw.u32le(10) : 0
+        switch j.transfer.acceptEnd(fileID: doneID, durationMs: durationMs,
+                                    generation: j.transfer.generation) {
+        case .matched:
             job = j
-            addLog("录音还没传全（\(j.data.count) / \(j.expected)），第 \(j.resumes) 次续传")
-            ble.send(Command.pullFile(j.id, offset: UInt32(j.data.count / 160 * 166)))
-        } else {
-            finishPull()
+            addLog("收到本条的结束通知（\(durationMs) 毫秒），连续覆盖 \(j.transfer.coverage.contiguousCount) 片")
+            switch j.transfer.readiness {
+            case .ready:
+                finishPull()
+            case .unknownLength:
+                failPull(j.id, String(localized: "设备说传完了，但这条录音的总长度不确定，暂时不能确认已经收全。录音还在录音豆里，请重试。"),
+                         failure: .unknownLength)
+            case .waitingForMoreData(let missing):
+                if case .resumeFromGap(let offset) = j.transfer.observe(idleFor: 3, backlog: assemblyBacklog) {
+                    job = j
+                    addLog("结束通知到了但还缺 \(missing) 片，从缺口续传（偏移 \(offset)）")
+                    ble.send(Command.pullFile(j.id, offset: offset))
+                }
+            case .endNotReceived, .notReceiving:
+                job = j
+            }
+        case .mismatched(let expected, let got):
+            addLog("忽略不属于当前文件的结束帧：当前 \(expected)，收到 \(got)")
+        case .unknownFileID:
+            addLog("忽略文件编号为 0 的结束帧（不是真的传完）")
+        case .withoutFileHead:
+            addLog("文件头还没到，忽略结束帧")
+        case .staleGeneration:
+            break
         }
     }
 
@@ -1132,65 +1179,160 @@ final class BeanStore {
 
     func cancelDownloads() {
         queue.removeAll()
-        if let job { failPull(job.id, nil) }
+        if let job { cancelPull(job.id) }
     }
 
     private func startNextPull() {
         guard job == nil, link == .ready, !queue.isEmpty else { return }
         let id = queue.removeFirst()
         guard let rec = recordings.first(where: { $0.id == id }) else { return startNextPull() }
-        job = PullJob(id: id, expected: Int(rec.size))
+        taskGeneration &+= 1
+        let generation = TransferGeneration(connection: connectionGeneration, task: taskGeneration)
+        var transfer = FileTransfer(fileID: id, expectedBytes: rec.size > 0 ? Int(rec.size) : nil,
+                                    generation: generation)
+        transfer.beginAttempt(generation)
+        job = PullJob(transfer: transfer)
         pull = PullProgress(id: id, received: 0, expected: Int(rec.size))
-        ble.send(Command.pullFile(id))
         Task { [weak self] in
-            // 20 秒没有任何数据就判定失败，不限制总时长
-            while let self, let j = self.job, j.id == id {
-                if !j.data.isEmpty, Date.now.timeIntervalSince(j.lastActivity) > 3 {
-                    self.addLog("3 秒没有新数据，按传完处理")
-                    self.finishPull()
-                    return
-                }
-                // 设备刚传完上一条，紧接着要下一条时常常只回一个文件头就没下文，隔几秒再要一次就正常
-                if j.data.isEmpty, !j.retried, Date.now.timeIntervalSince(j.lastActivity) > 5 {
-                    var again = j
-                    again.retried = true; again.lastActivity = .now
-                    self.job = again
-                    self.addLog("没等到数据，再要一次：\(id)")
-                    self.ble.send(Command.pullFile(id))
-                } else if Date.now.timeIntervalSince(j.lastActivity) > 20 {
-                    self.failPull(id, j.data.isEmpty ? String(localized: "设备没有回传数据。把录音豆靠近电脑再试一次。") : String(localized: "传输中途停了，请重试。"))
-                    return
-                }
+            guard let self else { return }
+            // 接收屏障：上一条的切片先全部在串行队列上走完，再请求新文件。
+            await self.drainAssemblyQueue()
+            guard self.job?.id == id else { return }
+            // 上一条没有正常收完：让上一轮先彻底停下，再请求新文件。
+            // 切片本身没有 fileID，这一步只能减少旧流混入；设备是否真的换流必须真机验证。
+            if self.stopBeforeNextPull {
+                self.stopBeforeNextPull = false
+                try? await Task.sleep(for: .milliseconds(400))
+                guard self.job?.id == id, self.link == .ready else { return }
+            }
+            self.ble.send(Command.pullFile(id))
+            self.monitorPull(id)
+        }
+    }
+
+    /// 等已经排进串行接收队列的包处理完。
+    private func drainAssemblyQueue() async {
+        await withCheckedContinuation { continuation in
+            pullQueue.async { continuation.resume() }
+        }
+    }
+
+    private func monitorPull(_ id: UInt32) {
+        Task { [weak self] in
+            while true {
                 try? await Task.sleep(for: .seconds(1))
+                guard let self, self.job?.id == id else { return }
+                self.observePull(id)
             }
         }
     }
 
-    private func finishPull() {
-        guard let j = job else { return }
-        job = nil; pull = nil
-        // 还有下一条要下：让设备歇一秒半再要，不然它容易只回文件头
-        defer { if !queue.isEmpty { Task { try? await Task.sleep(for: .seconds(1.5)); startNextPull() } } }
-        let usable = j.data.count / OggOpus.frameSize * OggOpus.frameSize
-        guard usable > 0 else { problem = Problem(title: String(localized: "这条录音是空的"), detail: String(localized: "录音豆里这一条没有声音数据，可能刚开始就结束了。")); return }
-        addLog("下载结束：\(j.packets) 个切片包，\(j.data.count) / \(j.expected) 字节")
-        if j.expected > 0, Double(j.data.count) < Double(j.expected) * 0.95 {
-            problem = Problem(title: String(localized: "这条录音没传完整"), detail: String(localized: "蓝牙中途断了一下，只收到 \(j.expected > 0 ? j.data.count * 100 / j.expected : 0)%。录音还在录音豆里，没有丢。"), action: .download(j.id))
-            return
-        }
-        let marks = j.marks
-        Task { [weak self] in
-            guard let self, await self.storeAudioAsync(id: j.id, data: j.data, sliceMarks: marks) else { return }
-            self.recordSuccessfulTiming("transfer.ble", started: j.started)
+    /// 3 秒没有新数据不再当成传完：先看接收队列积压，再按缺口续传；
+    /// 连续没有进展才进入可恢复暂停。
+    private func observePull(_ id: UInt32) {
+        guard var j = job, j.id == id else { return }
+        let idle = Date.now.timeIntervalSince(j.transfer.lastActivity)
+        let decision = j.transfer.observe(idleFor: idle, backlog: assemblyBacklog)
+        switch decision {
+        case .keepObserving, .drainQueue:
+            job = j
+        case .resumeFromGap(let offset):
+            job = j
+            addLog("停顿观察：\(Int(idle)) 秒没有新数据，按缺口续传（偏移 \(offset)，连续 \(j.transfer.coverage.contiguousCount) 片）")
+            ble.send(Command.pullFile(id, offset: offset))
+        case .finish:
+            job = j
+            finishPull()
+        case .pause(let reason):
+            job = j
+            pausePull(id, reason)
         }
     }
 
-    /// 异步落盘版：OggOpus 封装与 Opus 解码在后台串行执行，主 actor 只做结果回填。
+    private func finishPull() {
+        guard var j = job, j.transfer.state == .receiving else { return }
+        guard case .ready = j.transfer.readiness else {
+            if case .unknownLength = j.transfer.readiness {
+                failPull(j.id, String(localized: "这条录音的总长度不确定，暂时不能确认已经收全。录音还在录音豆里，请重试。"),
+                         failure: .unknownLength)
+            }
+            return
+        }
+        let id = j.id
+        let data = Data(j.transfer.coverage.contiguousData)
+        guard !data.isEmpty else {
+            failPull(id, String(localized: "这条录音是空的。录音豆里这一条没有声音数据，可能刚开始就结束了。"))
+            return
+        }
+        j.transfer.markVerifying()
+        j.transfer.markSaving()
+        job = j
+        pull = nil
+        stopBeforeNextPull = false
+        let marks = j.marks
+        let started = j.started
+        let expectedDuration = recordings.first { $0.id == id }?.duration
+        addLog("收齐：连续 \(j.transfer.coverage.contiguousCount) 片，\(data.count) / \(j.transfer.expectedBytes ?? 0) 字节，结束通知已核对")
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.storeAudioAsync(id: id, data: data, sliceMarks: marks,
+                                                expectedDuration: expectedDuration)
+            guard self.job?.id == id else { return }
+            self.job = nil
+            if ok { self.recordSuccessfulTiming("transfer.ble", started: started) }
+            guard !self.queue.isEmpty else { return }
+            // 还有下一条要下：让设备歇一秒半再要，不然它容易只回文件头
+            try? await Task.sleep(for: .seconds(1.5))
+            self.startNextPull()
+        }
+    }
+
+    /// 可恢复暂停：不保存、不标完成，也不自动回连重启。
+    private func pausePull(_ id: UInt32, _ reason: TransferPauseReason) {
+        guard var j = job, j.id == id else { return }
+        j.transfer.pause(reason)
+        job = nil; pull = nil
+        stopBeforeNextPull = true
+        ble.send(Command.stopTransfer())
+        let detail: String
+        switch reason {
+        case .awaitingReconnect:
+            detail = String(localized: "连接断开了。录音还在录音豆里，重新连上后再点下载。")
+        case .stalled(let attempts):
+            detail = String(localized: "连续 \(attempts) 次没有收到新的音频。录音还在录音豆里，把录音豆靠近电脑后再点下载。")
+        case .missingSlices(let count):
+            detail = String(localized: "设备说传完了，但从头开始还缺 \(count) 片。录音还在录音豆里，没有丢失，可以重新下载。")
+        }
+        let rec = recordings.first { $0.id == id }
+        recordTaskFailure(TaskFailure(kind: .download,
+                                      title: rec?.displayTitle ?? String(localized: "录音 \(id)"),
+                                      message: detail, recordingID: id,
+                                      isMaterial: rec?.isMaterial ?? false))
+        problem = Problem(title: String(localized: "这条录音没下载下来"), detail: detail, action: .download(id))
+        addLog("下载暂停（可恢复）：\(detail)")
+    }
+
+    /// 主动取消：保留设备上的录音，不自动回连重启。
+    private func cancelPull(_ id: UInt32) {
+        guard var j = job, j.id == id else { return }
+        j.transfer.cancel()
+        job = nil; pull = nil
+        stopBeforeNextPull = false
+        ble.send(Command.stopTransfer())
+        addLog("已取消下载 \(id)")
+        startNextPull()
+    }
+
+    /// 异步落盘版：OggOpus 封装与 Opus 解码在后台串行执行，先写候选文件，
+    /// 全部成功后再原子替换正式文件；失败不碰已有的有效录音，也不触发转写。
     @discardableResult
-    func storeAudioAsync(id: UInt32, data: Data, sliceMarks: Set<UInt32>, processNow: Bool = true) async -> Bool {
-        let usable = data.count / OggOpus.frameSize * OggOpus.frameSize
-        guard usable > 0 else { return false }
-        let packets = OggOpus.frames(fromRaw: data.prefix(usable))
+    func storeAudioAsync(
+        id: UInt32,
+        data: Data,
+        sliceMarks: Set<UInt32>,
+        processNow: Bool = true,
+        expectedDuration: TimeInterval? = nil
+    ) async -> Bool {
         var marks = sliceMarks.map { Double($0) * 0.02 }
         if let k = pendingMarks.firstIndex(where: { m in
             m.file == id || (recordings.first(where: { $0.id == id })?.date.map { abs($0.timeIntervalSince(m.start)) < 15 } ?? false)
@@ -1198,8 +1340,8 @@ final class BeanStore {
         let ogg = oggURL(id), wav = wavURL(id)
         let result = await Task.detached(priority: .userInitiated) { () -> Result<Double, NSError> in
             do {
-                try OggOpus.mux(packets: packets).write(to: ogg, options: .atomic)
-                return .success(try OpusDecoder.writeWAV(packets: packets, to: wav))
+                return .success(try Self.prepareAndCommitAudio(id: id, data: data, ogg: ogg, wav: wav,
+                                                               expectedDuration: expectedDuration))
             } catch {
                 return .failure(error as NSError)
             }
@@ -1216,11 +1358,8 @@ final class BeanStore {
             if processNow, settings.autoProcess { process(id) }
             return true
         case .failure(let error):
-            let message = error.localizedDescription
-            addLog("保存失败，清掉半成品文件 \(id)：\(message)")
-            try? FileManager.default.removeItem(at: ogg)
-            try? FileManager.default.removeItem(at: wav)
-            problem = Problem(title: String(localized: "录音没能存到这台 Mac"), detail: String(localized: "\(message)\n看看磁盘是不是满了。录音还在录音豆里，腾出空间后可以重新下载。"), action: .download(id))
+            addLog("保存失败，保留原有录音 \(id)：\(error.localizedDescription)")
+            problem = Problem(title: String(localized: "录音没能存到这台 Mac"), detail: String(localized: "\(error.localizedDescription)\n原有的录音没有被删掉。录音还在录音豆里，腾出空间后可以重新下载。"), action: .download(id))
             return false
         }
     }
@@ -1229,12 +1368,9 @@ final class BeanStore {
     /// `processNow` 为 false 时先不转写整理（快传期间电脑不在原来的网络上，云端模型连不到）。
     @discardableResult
     func storeAudio(id: UInt32, data: Data, sliceMarks: Set<UInt32>, processNow: Bool = true) -> Bool {
-        let usable = data.count / OggOpus.frameSize * OggOpus.frameSize
-        guard usable > 0 else { return false }
-        let packets = OggOpus.frames(fromRaw: data.prefix(usable))
         do {
-            try OggOpus.mux(packets: packets).write(to: oggURL(id), options: .atomic)
-            let seconds = try OpusDecoder.writeWAV(packets: packets, to: wavURL(id))
+            let seconds = try Self.prepareAndCommitAudio(id: id, data: data, ogg: oggURL(id), wav: wavURL(id),
+                                                         expectedDuration: nil)
             if let i = recordings.firstIndex(where: { $0.id == id }) {
                 recordings[i].downloaded = true
                 recordings[i].duration = seconds
@@ -1252,17 +1388,60 @@ final class BeanStore {
             if processNow, settings.autoProcess { process(id) }
             return true
         } catch {
-            addLog("保存失败，清掉半成品文件 \(id)：\(error.localizedDescription)")
-            try? FileManager.default.removeItem(at: oggURL(id))
-            try? FileManager.default.removeItem(at: wavURL(id))
-            problem = Problem(title: String(localized: "录音没能存到这台 Mac"), detail: String(localized: "\(error.localizedDescription)\n看看磁盘是不是满了。录音还在录音豆里，腾出空间后可以重新下载。"), action: .download(id))
+            addLog("保存失败，保留原有录音 \(id)：\(error.localizedDescription)")
+            problem = Problem(title: String(localized: "录音没能存到这台 Mac"), detail: String(localized: "\(error.localizedDescription)\n原有的录音没有被删掉。录音还在录音豆里，腾出空间后可以重新下载。"), action: .download(id))
             return false
         }
     }
 
-    private func failPull(_ id: UInt32, _ message: String?) {
-        guard job?.id == id else { return }
+    /// 封装 → 完整解码 → 核对时长 → 写候选文件 → 全部成功后原子替换。
+    /// 任何一步失败都只清候选文件，不删除已有的有效录音。
+    nonisolated static func prepareAndCommitAudio(
+        id: UInt32,
+        data: Data,
+        ogg: URL,
+        wav: URL,
+        expectedDuration: TimeInterval?
+    ) throws -> TimeInterval {
+        let usable = data.count / OggOpus.frameSize * OggOpus.frameSize
+        guard usable > 0 else { throw AudioCommitError("没有可用的音频数据") }
+        let packets = OggOpus.frames(fromRaw: data.prefix(usable))
+        let token = UUID().uuidString
+        let folder = ogg.deletingLastPathComponent()
+        let candidateOgg = folder.appendingPathComponent(".\(id).\(token).candidate.ogg")
+        let candidateWav = folder.appendingPathComponent(".\(id).\(token).candidate.wav")
+        defer {
+            try? FileManager.default.removeItem(at: candidateOgg)
+            try? FileManager.default.removeItem(at: candidateWav)
+        }
+        try OggOpus.mux(packets: packets).write(to: candidateOgg)
+        let seconds = try OpusDecoder.writeWAV(packets: packets, to: candidateWav)
+        guard seconds > 0 else { throw AudioCommitError("解码后时长是 0") }
+        if let expectedDuration, expectedDuration > 0 {
+            let tolerance = max(2, expectedDuration * 0.02)
+            guard abs(seconds - expectedDuration) <= tolerance else {
+                throw AudioCommitError("解码时长 \(String(format: "%.2f", seconds)) 秒，和设备报的 \(String(format: "%.2f", expectedDuration)) 秒对不上")
+            }
+        }
+        try AudioFileCommit.replace([
+            .init(candidate: candidateWav, destination: wav),
+            .init(candidate: candidateOgg, destination: ogg),
+        ])
+        return seconds
+    }
+
+    nonisolated struct AudioCommitError: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { message }
+    }
+
+    private func failPull(_ id: UInt32, _ message: String?, failure: TransferFailure? = nil) {
+        guard var j = job, j.id == id else { return }
+        j.transfer.fail(failure ?? .other(message ?? ""))
         job = nil; pull = nil
+        stopBeforeNextPull = true
+        ble.send(Command.stopTransfer())
         if let message {
             let rec = recordings.first { $0.id == id }
             recordTaskFailure(TaskFailure(kind: .download,
