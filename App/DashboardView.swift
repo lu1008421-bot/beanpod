@@ -196,7 +196,7 @@ struct DashboardView: View {
                         Label("录音豆里有 \(toDownload) 条录音还没下载", systemImage: "icloud.and.arrow.down")
                         Spacer()
                         if store.canWiFiSync, store.pendingWiFiBytes > 2 * 1024 * 1024 {
-                            Button("Wi‑Fi 快传（快约 10 倍）…") { nav.confirmWiFiSync = true }
+                            Button("Wi‑Fi 快传…") { nav.confirmWiFiSync = true }
                                 .buttonStyle(.borderedProminent).tint(Theme.accent)
                         } else if store.wifiSyncWorthOffering {
                             Button("Wi‑Fi 快传…") { nav.confirmWiFiSync = true }
@@ -406,7 +406,7 @@ struct Hero: View {
     private var line: String {
         if store.isRecording { return store.recordingOnMac ? String(localized: "在听，录的是这台 Mac 的\(store.macSource.name)。") : String(localized: "在听，你说。") }
         // Wi‑Fi 快传时蓝牙是自己主动断开的，别说「没连上」
-        if store.wifi != nil { return String(localized: "正在用 Wi‑Fi 把录音搬回来，这一分钟电脑上不了网，马上就好。") }
+        if store.wifi != nil { return String(localized: "正在用 Wi‑Fi 把录音搬回来；传输期间这台 Mac 会离开原来的 Wi‑Fi。") }
         if store.link != .ready, store.stages.isEmpty, store.recState == .idle { return String(localized: "录音豆没连上。把它拿出来我就醒；想现在就录，用这台 Mac 也行。") }
         if store.recState == .paused { return String(localized: "先歇一下。想接着录就点继续，录完了点结束。") }
         if cheering, store.stages.isEmpty { return String(localized: "连上啦，随时可以开始。") }

@@ -176,7 +176,7 @@ struct RootView: View {
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.8), value: store.banner)
         .overlay(alignment: .top) {
-            // Wi‑Fi 快传期间一直挂着：这一分钟电脑不在原来的网络上，得让人随时知道进行到哪了
+            // Wi‑Fi 快传期间一直挂着：传输期间这台 Mac 不在原来的网络上，随时显示真实阶段
             if let wifi = store.wifi {
                 HStack(spacing: 10) {
                     Image(systemName: "wifi").foregroundStyle(Theme.accent).symbolEffect(.variableColor.iterative, options: .repeating)
@@ -187,6 +187,9 @@ struct RootView: View {
                     } else {
                         ProgressView().controlSize(.small)
                     }
+                    Button("停止") { store.cancelWiFiSync() }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .glassEffect(.regular, in: .capsule)
@@ -282,7 +285,7 @@ struct RootView: View {
             Button("开始快传") { store.startWiFiSync() }
             Button("还是用蓝牙", role: .cancel) {}
         } message: {
-            Text(store.wifiSyncEstimate + "\n\n" + String(localized: "快传时这台 Mac 会离开现在的 Wi‑Fi、连到录音豆上，大约一分钟上不了网，传完自动连回来。"))
+            Text(store.wifiSyncEstimate + "\n\n" + String(localized: "快传时这台 Mac 会离开现在的 Wi‑Fi、连到录音豆上；传输期间可能没有网络，传完或失败后会尝试连回原来的 Wi‑Fi。"))
         }
         .alert(store.problem?.title ?? "", isPresented: Binding(get: { store.problem != nil }, set: { if !$0 { store.problem = nil } }), presenting: store.problem) { p in
             if let action = p.action {
@@ -291,6 +294,15 @@ struct RootView: View {
                     case .settings: SettingsView.open(.models, with: openSettings)
                     case .device: nav.route = .device
                     default: store.resolve(action)
+                    }
+                }
+                if let secondary = p.secondaryAction {
+                    Button(secondary.label) {
+                        switch secondary {
+                        case .settings: SettingsView.open(.models, with: openSettings)
+                        case .device: nav.route = .device
+                        default: store.resolve(secondary)
+                        }
                     }
                 }
                 Button("先不管", role: .cancel) {}
@@ -1350,7 +1362,7 @@ struct RecordingsView: View {
                 } else if store.recordings.contains(where: { $0.onDevice && !$0.downloaded && !$0.inProgress }) {
                     Button("全部下载", systemImage: "arrow.down.circle") { store.downloadAll() }.disabled(!store.encryptionReady)
                     if store.canWiFiSync, store.pendingWiFiBytes > 2 * 1024 * 1024 {
-                        Button("用 Wi‑Fi 快传（快约 10 倍）…", systemImage: "wifi") { nav.confirmWiFiSync = true }
+                        Button("用 Wi‑Fi 快传…", systemImage: "wifi") { nav.confirmWiFiSync = true }
                             .tint(Theme.accent)
                     } else if store.wifiSyncWorthOffering {
                         Button("用 Wi‑Fi 快传…", systemImage: "wifi") { nav.confirmWiFiSync = true }

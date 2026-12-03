@@ -36,8 +36,6 @@ final class BeanStore {
     /// Wi‑Fi 快传：正在进行的那一次（没有就是 nil），以及录音豆对「开热点」命令的回包。
     var wifi: WiFiSync?
     @ObservationIgnored var wifiReply: Packet?
-    /// 快传没传完的，等蓝牙连回来后接着用蓝牙下。
-    @ObservationIgnored var wifiFallback = false
     /// 刚连上录音豆，还没把「在外面录的」同步下来。列表和密钥都到位后才动手。
     @ObservationIgnored var syncOnConnect = false
     /// 刚连上、第一份清单还没回来：回来后一定说一句（有几条新录音 / 都同步过了 / 有录音被别处取走）。
@@ -114,7 +112,11 @@ final class BeanStore {
     }
     @ObservationIgnored var scratchTried: Set<UInt32> = []
     var info: DeviceInfo?
+    /// 最近一次收到设备信息包的时刻；快传前用它判断电量查询是否真的回了。
+    @ObservationIgnored var deviceInfoAt: Date?
     var encryptionReady = false
+    /// Wi‑Fi 快传收到取消请求：走到统一下一检查点后清理。
+    @ObservationIgnored var wifiCancelRequested = false
     /// 最近删除（Trash.swift）：本机删掉的录音放 7 天，可以恢复。
     var trash: [TrashedRecording] = []
 
@@ -234,8 +236,10 @@ final class BeanStore {
         var title: String
         var detail = ""
         var action: Action?
+        var secondaryAction: Action?
         enum Action: Equatable {
             case settings, device, download(UInt32), process(UInt32), polish(UInt32), screenPermission, micPermission
+            case wifiRetry([UInt32]), resumeBLE([UInt32])
             var label: String {
                 switch self {
                 case .settings: String(localized: "打开设置")
@@ -243,6 +247,8 @@ final class BeanStore {
                 case .download: String(localized: "重新下载")
                 case .process, .polish: String(localized: "再试一次")
                 case .screenPermission, .micPermission: String(localized: "打开系统设置")
+                case .wifiRetry: String(localized: "重试 Wi‑Fi 快传")
+                case .resumeBLE: String(localized: "改用蓝牙继续")
                 }
             }
         }
@@ -321,6 +327,11 @@ final class BeanStore {
         case .download(let id): download(id)
         case .process(let id): process(id)
         case .polish(let id): polishRecording(id)
+        case .wifiRetry(let ids):
+            #if os(macOS)
+            startWiFiSync(ids: ids)
+            #endif
+        case .resumeBLE(let ids): ids.forEach { download($0) }
         #if os(macOS)
         case .screenPermission:
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
@@ -367,8 +378,8 @@ final class BeanStore {
     @ObservationIgnored private var savingTransferID: UInt32?
     /// 正常接收/保存期间阻止空闲系统睡眠；完成、暂停、失败立即释放。
     @ObservationIgnored private let transferActivity = TransferActivityKeeper()
-    /// 断点、片段和队列都放在数据根的 Transfers/ 下。
-    @ObservationIgnored private lazy var transferStore = TransferStore(
+    /// 断点、片段和队列都放在数据根的 Transfers/ 下。BLE 与 Wi‑Fi 共用同一份。
+    @ObservationIgnored lazy var transferStore = TransferStore(
         root: dataRoot.appendingPathComponent("Transfers", isDirectory: true))
     /// 启动时读到的用户原有任务；连接并核对设备清单后再恢复。
     @ObservationIgnored private var persistedTasks: [TransferTaskRecord] = []
@@ -619,11 +630,39 @@ final class BeanStore {
     var sessionCrypto: CryptoSession { crypto }
     func dropBLEForWiFi() { autoConnectAllowed = false; ble.disconnect(forget: false) }
     func resumeBLEAfterWiFi() { autoConnectAllowed = true; ble.reconnect() }
-    /// 停下正在进行的蓝牙下载，并告诉录音豆别再传了。返回刚才是不是真有一条在传。
-    func haltBLEDownloads() -> Bool {
+    /// BLE/Wi‑Fi 共用的活动断言入口。
+    func beginTransferActivity() { transferActivity.begin() }
+    func endTransferActivity() { transferActivity.end() }
+
+    /// 切到 Wi‑Fi 前：把当前 BLE 传输停在检查点，排空接收管线，并把 BLE 队列挂起。
+    /// 不清空片段、不自动标取消；后续用户选择“改用蓝牙”时还能从这里继续。
+    @discardableResult
+    func pauseActiveBLEForWiFi() async -> Bool {
         let active = job != nil
-        cancelDownloads()
+        if let running = job {
+            let id = running.id
+            let pipeline = running.pipeline
+            job = nil; pull = nil; savingTransferID = nil
+            stopBeforeNextPull = true
+            receiveSlot.deactivate(pipeline)
+            lastPipeline = pipeline
+            transferActivity.end()
+            ble.send(Command.stopTransfer())
+            pipeline.stop(flush: true)
+            await pipeline.drain()
+            upsertRecord(id, state: .retryPaused, reason: "wifiHandoff")
+        }
+        let queued = queue
+        queue.removeAll()
+        for id in queued { upsertRecord(id, state: .retryPaused, reason: "wifiHandoff") }
+        savePersistedTasks()
         return active
+    }
+
+    /// Wi‑Fi 任务状态使用同一份 queue.json；retryPaused 会阻止回连后自动被 BLE 拉起。
+    func setWiFiTaskStates(_ ids: [UInt32], state: TransferTaskState, reason: String) {
+        for id in ids { upsertRecord(id, state: state, reason: reason) }
+        savePersistedTasks()
     }
     /// 把一条录音从下载里拿掉：排着队的取消排队，正在传的停下。
     func dropFromDownloads(_ id: UInt32) {
@@ -671,9 +710,8 @@ final class BeanStore {
         if let name = ble.connectedName, !name.isEmpty { deviceName = name }
         connectionGeneration &+= 1
         crypto = CryptoSession()
-        syncOnConnect = settings.autoDownload || wifiFallback
-        reportOnConnect = !wifiFallback
-        wifiFallback = false
+        syncOnConnect = settings.autoDownload
+        reportOnConnect = true
         scratchTried = []
         currentDeviceFile = 0
         // 用 Mac 录到一半时录音豆自己连上了：计时属于 Mac 那条录音，不能清零
@@ -928,6 +966,7 @@ final class BeanStore {
                 let wasInCase = info?.micCharging
                 let wasRecording = info?.recording == true
                 info = parsed
+                deviceInfoAt = .now
                 caseChanged(from: wasInCase, to: parsed.micCharging)
                 // 它刚才在录、现在停了，而且不是豆仓让它停的（豆仓点暂停或结束时会先把状态改掉，走不到这里）：
                 // 是在录音豆上按的键。让实时出字把最后一句收掉，再重新列一遍，该同步的拉下来
@@ -1436,7 +1475,7 @@ final class BeanStore {
 
     // MARK: 断点与队列
 
-    private var deviceIdentity: String {
+    var deviceIdentity: String {
         DeviceIdentity.hash(ble.stableDeviceKey ?? "unknown-device")
     }
 
@@ -1842,8 +1881,20 @@ final class BeanStore {
         startNextPull()
     }
 
+    /// 设备是否在录音或还有未结束的录音（快传入口检查用）。
+    var deviceAppearsRecording: Bool {
+        info?.recording == true || recState != .idle || sessionOpen || activeFileID != 0
+    }
+
+    /// 正在接收/保存的这条 BLE 任务；快传入口要把它也算进待传列表。
+    var activeTransferID: UInt32? { job?.id }
+    var isSavingTransfer: Bool { savingTransferID != nil }
+
+    /// 主动问一次设备信息；结果通过 info/deviceInfoAt 回填。
+    func queryDeviceInfo() { ble.send(Command.deviceInfo()) }
+
     /// 下载/保存是否占着传输通道。转写排队等它结束，避免和接收抢 CPU/磁盘。
-    var hasActiveTransfer: Bool { job != nil || (link == .ready && !queue.isEmpty) }
+    var hasActiveTransfer: Bool { job != nil || wifi != nil || (link == .ready && !queue.isEmpty) }
 
     nonisolated static func millis(since start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
         let duration = start.duration(to: end)

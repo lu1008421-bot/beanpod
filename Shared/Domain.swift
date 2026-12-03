@@ -683,7 +683,7 @@ nonisolated func promptDuration(_ t: TimeInterval) -> String {
 /// 一次 Wi‑Fi 快传的进度，给界面看的。
 nonisolated struct WiFiSync: Equatable {
     var started = Date.now
-    enum Phase: Equatable { case opening, joining, connecting, transferring, closing }
+    enum Phase: Equatable { case opening, joining, connecting, transferring, verifying, restoring, closing }
     var phase: Phase = .opening
     var total: Int
     /// 正在传第几条（从 1 数）。
@@ -694,10 +694,12 @@ nonisolated struct WiFiSync: Equatable {
     var text: String {
         switch phase {
         case .opening: String(localized: "正在让录音豆打开 Wi‑Fi…")
-        case .joining: String(localized: "正在连到录音豆上…")
-        case .connecting: String(localized: "连上了，马上开始传…")
+        case .joining: String(localized: "正在连到录音豆的 Wi‑Fi…")
+        case .connecting: String(localized: "已连上录音豆，正在建立快传连接…")
         case .transferring: total > 1 ? String(localized: "Wi‑Fi 快传 · 第 \(index) / \(total) 条") : String(localized: "Wi‑Fi 快传中…")
-        case .closing: String(localized: "传完了，正在连回原来的 Wi‑Fi…")
+        case .verifying: String(localized: "正在校验并保存录音…")
+        case .restoring: String(localized: "正在恢复原来的 Wi‑Fi…")
+        case .closing: String(localized: "正在清理并恢复蓝牙…")
         }
     }
 }

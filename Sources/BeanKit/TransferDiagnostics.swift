@@ -49,6 +49,7 @@ public struct TransferDiagnostics: Equatable, Sendable {
     public var disconnectErrorCode: Int?
     public var recoveryReason: String?
     public var outcome: String
+    public var channel: String
 
     public init(
         build: String,
@@ -74,7 +75,8 @@ public struct TransferDiagnostics: Equatable, Sendable {
         disconnectErrorDomain: String? = nil,
         disconnectErrorCode: Int? = nil,
         recoveryReason: String? = nil,
-        outcome: String
+        outcome: String,
+        channel: String = "BLE"
     ) {
         self.build = build
         self.sessionID = sessionID
@@ -100,6 +102,7 @@ public struct TransferDiagnostics: Equatable, Sendable {
         self.disconnectErrorCode = disconnectErrorCode
         self.recoveryReason = recoveryReason
         self.outcome = outcome
+        self.channel = channel
     }
 
     /// 单行、固定字段顺序，便于 grep 和后续统计；不包含任何载荷。
@@ -113,7 +116,7 @@ public struct TransferDiagnostics: Equatable, Sendable {
         }
         let disconnect = disconnectErrorDomain.map { "\($0)/\(disconnectErrorCode ?? 0)" } ?? "-"
         return [
-            "传输诊断 会话 \(sessionID) 构建 \(build)",
+            "传输诊断 通道 \(channel) 会话 \(sessionID) 构建 \(build)",
             "文件 \(fileID)",
             "体积 \(expectedBytes.map(String.init) ?? "未知")B",
             "唯一音频 \(uniqueAudioBytes)B",
