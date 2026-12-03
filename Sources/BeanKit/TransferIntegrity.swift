@@ -264,7 +264,10 @@ public struct FileTransfer: Equatable, Sendable {
     public private(set) var endMatched = false
     public private(set) var coverage = SliceCoverage()
     public private(set) var packetCount = 0
-    public private(set) var lastActivity: Date
+    /// 最后收到切片的时间：重复片、冲突片、超范围片也会刷新它，只用于诊断。
+    public private(set) var lastPacketReceived: Date
+    /// 最后一次真正推进连续覆盖（或文件头/新尝试就绪）的时间。停顿判定只看这个。
+    public private(set) var lastProgress: Date
     public private(set) var gapResumes = 0
     public private(set) var noProgressStalls = 0
     /// 这条任务是从磁盘检查点接着做的。续传的前几片要和已有内容比对。
@@ -278,7 +281,8 @@ public struct FileTransfer: Equatable, Sendable {
         self.fileID = fileID
         self.generation = generation
         self.state = .queued
-        self.lastActivity = now
+        self.lastPacketReceived = now
+        self.lastProgress = now
         if let expectedBytes, expectedBytes > 0 {
             self.expectedBytes = expectedBytes
             self.expectedSlices = Self.slices(forBytes: expectedBytes)
@@ -307,7 +311,8 @@ public struct FileTransfer: Equatable, Sendable {
         head = nil
         endMatched = false
         state = .awaitingFileHead
-        lastActivity = now
+        lastPacketReceived = now
+        lastProgress = now
     }
 
     // MARK: 文件头
@@ -335,7 +340,8 @@ public struct FileTransfer: Equatable, Sendable {
             coverage.reserve(expectedBytes: bytes)
         }
         state = .receiving
-        lastActivity = now
+        lastPacketReceived = now
+        lastProgress = now
         return .accepted(expectedBytes: expectedBytes)
     }
 
@@ -351,9 +357,17 @@ public struct FileTransfer: Equatable, Sendable {
         // 文件头没到、密钥没就绪时，任何切片都不收：那是上一条的尾巴。
         guard headAccepted, state == .receiving else { return .notReady }
 
+        // 收到包本身不算进展：重复片、冲突片、超范围片和旧流也会持续送片。
+        // 只有真正推进连续覆盖才刷新有效进展；否则“无进展”计时永远被无效片重置，
+        // 任务会一直占着 job，既不续传也不进入可恢复暂停。
         packetCount += 1
-        lastActivity = now
-        return coverage.offer(sequence: sequence, bytes: decrypted, expectedSlices: expectedSlices)
+        lastPacketReceived = now
+        let before = coverage.contiguousCount
+        let acceptance = coverage.offer(sequence: sequence, bytes: decrypted, expectedSlices: expectedSlices)
+        if case .accepted = acceptance, coverage.contiguousCount > before {
+            lastProgress = now
+        }
+        return acceptance
     }
 
     // MARK: 结束通知
@@ -370,7 +384,6 @@ public struct FileTransfer: Equatable, Sendable {
         guard headAccepted else { return .withoutFileHead }
 
         endMatched = true
-        lastActivity = now
         // 总长未知时，结束通知里的时长是唯一可用的长度依据：20 ms 一片。
         if expectedSlices == nil, let durationMs, durationMs > 0 {
             let slices = durationMs / 20
@@ -399,6 +412,9 @@ public struct FileTransfer: Equatable, Sendable {
 
     /// 3 秒没数据不再直接当成传完：先看接收队列，再按缺口续传；
     /// 连续两次都没有新进展才进入可恢复暂停。
+    ///
+    /// `idle` 必须按「最后一次有效进展」（`lastProgress`）计算，不能用收包时间：
+    /// 重复片、冲突片、超范围片和旧流会持续送片，按收包时间算永远不会停顿。
     public mutating func observe(idleFor idle: TimeInterval, backlog: Int, now: Date = .now) -> StallDecision {
         switch state {
         case .completed, .failed, .cancelled, .verifying, .saving:
@@ -417,7 +433,7 @@ public struct FileTransfer: Equatable, Sendable {
                 gapResumes = 1
                 progressAtLastGapResume = coverage.contiguousCount
                 generation = generation.nextAttempt()
-                lastActivity = now
+                lastProgress = now
                 return .resumeFromGap(offset: coverage.resumeUnits)
             }
             noProgressStalls += 1
@@ -447,7 +463,7 @@ public struct FileTransfer: Equatable, Sendable {
             headAccepted = false
             endMatched = false
             state = .awaitingFileHead
-            lastActivity = now
+            lastProgress = now
             return .resumeFromGap(offset: coverage.resumeUnits)
         }
 
@@ -459,7 +475,7 @@ public struct FileTransfer: Equatable, Sendable {
             headAccepted = false
             endMatched = false
             state = .awaitingFileHead
-            lastActivity = now
+            lastProgress = now
             return .resumeFromGap(offset: coverage.resumeUnits)
         }
         state = .paused(.missingSlices(count: max(0, Int((expectedSlices ?? coverage.contiguousCount) - coverage.contiguousCount))))

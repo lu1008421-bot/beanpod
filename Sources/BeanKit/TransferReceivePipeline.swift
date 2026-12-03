@@ -339,7 +339,8 @@ public final class TransferReceivePipeline: @unchecked Sendable {
     private func observeTick() {
         guard !stopped, !readyEmitted else { return }
         persistIfNeeded(force: false)
-        let idle = Date.now.timeIntervalSince(transfer.lastActivity)
+        // 停顿按「最后一次有效进展」算：无效片（重复/冲突/超范围/旧流）不算进展。
+        let idle = Date.now.timeIntervalSince(transfer.lastProgress)
         switch transfer.observe(idleFor: idle, backlog: 0) {
         case .keepObserving, .drainQueue:
             break

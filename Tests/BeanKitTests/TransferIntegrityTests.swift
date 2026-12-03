@@ -45,9 +45,11 @@ private func receivingTransfer(
     return t
 }
 
-private func feed(_ t: inout FileTransfer, _ packet: Packet, generation g: TransferGeneration = generation) -> [SliceAcceptance] {
+private func feed(_ t: inout FileTransfer, _ packet: Packet,
+                  generation g: TransferGeneration = generation,
+                  now: Date = .now) -> [SliceAcceptance] {
     Slice.parse(packet).map { slice in
-        t.acceptSlice(sequence: slice.sequence, decrypted: slice.data, generation: g)
+        t.acceptSlice(sequence: slice.sequence, decrypted: slice.data, generation: g, now: now)
     }
 }
 
@@ -246,6 +248,35 @@ private func feed(_ t: inout FileTransfer, _ packet: Packet, generation g: Trans
     #expect(t.observe(idleFor: 6, backlog: 0) == .pause(.stalled(noProgressAttempts: 1)))
     #expect(t.state == .paused(.stalled(noProgressAttempts: 1)))
     #expect(t.observe(idleFor: 30, backlog: 0) == .keepObserving)
+}
+
+/// 验收 N1：旧流/坏流持续送重复片和超大序号时，不能把「无进展」计时一直刷新成 0。
+@Test func invalidSliceFloodCannotHoldTheJobOpen() {
+    var t = receivingTransfer(expectedSlices: 4)
+    let start = Date.now
+    #expect(feed(&t, slicePacket(sequence: 0), now: start) == [.accepted(sequence: 0)])
+    let progressed = t.lastProgress
+
+    // 每秒都有片进来，但一条有效进展都没有。
+    var clock = start
+    for _ in 0..<6 {
+        clock = clock.addingTimeInterval(1)
+        #expect(feed(&t, slicePacket(sequence: 487_825), now: clock) == [.outOfRange(sequence: 487_825)])
+        #expect(feed(&t, slicePacket(sequence: 0), now: clock) == [.duplicate(sequence: 0)])
+        #expect(t.lastPacketReceived == clock)      // 包确实在到
+        #expect(t.lastProgress == progressed)       // 但有效进展没动
+    }
+    #expect(t.coverage.contiguousCount == 1)
+
+    // 按有效进展算已经静默 6 秒：先按缺口续传；预算用尽后进入可恢复暂停，不能无限挂着。
+    let idle = clock.timeIntervalSince(t.lastProgress)
+    #expect(idle >= 3)
+    #expect(t.observe(idleFor: idle, backlog: 0) == .resumeFromGap(offset: 1 * 166))
+    #expect(t.state == .awaitingFileHead)
+
+    // 续传之后仍然没有文件头/有效片：按 5 秒窗口进入可恢复暂停，不会静默挂着。
+    #expect(t.observe(idleFor: 5.5, backlog: 0) == .pause(.stalled(noProgressAttempts: 1)))
+    #expect(t.state == .paused(.stalled(noProgressAttempts: 1)))
 }
 
 @Test func stallObservationFinishesOnlyWhenReady() {
