@@ -138,6 +138,14 @@ nonisolated final class BLEClient: NSObject, @unchecked Sendable, @preconcurrenc
 
     var hasRememberedDevice: Bool { UserDefaults.standard.string(forKey: Self.lastMACKey) != nil }
 
+    /// 稳定设备标识：优先用广播里的 MAC，其次系统给的外设标识。只用于给断点任务分组。
+    var stableDeviceKey: String? {
+        let d = UserDefaults.standard
+        if let mac = d.string(forKey: Self.lastMACKey), !mac.isEmpty { return mac }
+        if let id = d.string(forKey: Self.lastDeviceKey), !id.isEmpty { return id }
+        return nil
+    }
+
     func disconnect(forget: Bool) {
         bleQueue.async { [self] in
             awaiting = false
@@ -165,7 +173,7 @@ nonisolated final class BLEClient: NSObject, @unchecked Sendable, @preconcurrenc
             guard let p = active, let c = writeChar, link == .ready else { return }
             let type: CBCharacteristicWriteType = c.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
             let mtu = max(20, p.maximumWriteValueLength(for: type))
-            emitLog("→ \(Array(frame).hex)")
+            emitLog("→ \(describe(frame))")
             var offset = 0
             while offset < frame.count {
                 let end = min(offset + mtu, frame.count)
@@ -173,6 +181,15 @@ nonisolated final class BLEClient: NSObject, @unchecked Sendable, @preconcurrenc
                 offset = end
             }
         }
+    }
+
+    /// 公钥和 Wi‑Fi 配置不进日志；其余命令只含编号/偏移，保留十六进制便于排查。
+    private func describe(_ frame: Data) -> String {
+        let bytes = Array(frame)
+        guard bytes.count >= 7 else { return bytes.hex }
+        if bytes[5] == 0x2E, bytes[6] == 0x01 { return "2E 01（公钥不记录）" }
+        if bytes[5] == 0x1A, bytes[6] == 0x05 { return "1A 05（Wi‑Fi 配置不记录）" }
+        return bytes.hex
     }
 
     // MARK: CBCentralManagerDelegate

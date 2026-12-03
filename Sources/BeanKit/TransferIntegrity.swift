@@ -9,6 +9,12 @@ public enum TransferPauseReason: Equatable, Sendable {
     case stalled(noProgressAttempts: Int)
     /// 设备说传完了，但从第 0 片起仍有缺口。
     case missingSlices(count: Int)
+    /// 磁盘断点损坏且没有可回退的检查点；需要用户决定重下或放弃。
+    case checkpointUnreadable
+    /// 续传重叠片内容与已存片段不一致；不能混拼。
+    case contentMismatch
+    /// 用户主动暂停；保留片段，不自动重启。
+    case userPaused
 }
 
 public enum TransferFailure: Equatable, Sendable {
@@ -178,6 +184,15 @@ public struct SliceCoverage: Equatable, Sendable {
         return .accepted(sequence: sequence)
     }
 
+    /// 从持久化片段恢复连续前缀。长度必须是整片；返回 false 表示 sidecar 与片段对不上。
+    public mutating func seedContiguous(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count % Slice.dataSize == 0 else { return false }
+        contiguousBytes = bytes
+        contiguousCount = UInt32(bytes.count / Slice.dataSize)
+        ahead.removeAll()
+        return true
+    }
+
     private func existingBytes(_ sequence: UInt32) -> [UInt8]? {
         if sequence < contiguousCount {
             let start = Self.audioOffset(sequence)
@@ -243,11 +258,14 @@ public struct FileTransfer: Equatable, Sendable {
     public private(set) var lastActivity: Date
     public private(set) var gapResumes = 0
     public private(set) var noProgressStalls = 0
+    /// 这条任务是从磁盘检查点接着做的。续传的前几片要和已有内容比对。
+    public private(set) var resumedFromCheckpoint = false
 
     /// 上次续传时连续覆盖到了多少片，用来判断这次停顿有没有进展。
     public private(set) var progressAtLastGapResume: UInt32 = 0
 
-    public init(fileID: UInt32, expectedBytes: Int?, generation: TransferGeneration, now: Date = .now) {
+    public init(fileID: UInt32, expectedBytes: Int?, generation: TransferGeneration,
+                now: Date = .now, resumingFrom persisted: [UInt8]? = nil) {
         self.fileID = fileID
         self.generation = generation
         self.state = .queued
@@ -255,6 +273,10 @@ public struct FileTransfer: Equatable, Sendable {
         if let expectedBytes, expectedBytes > 0 {
             self.expectedBytes = expectedBytes
             self.expectedSlices = Self.slices(forBytes: expectedBytes)
+        }
+        if let persisted, !persisted.isEmpty, coverage.seedContiguous(persisted) {
+            resumedFromCheckpoint = true
+            progressAtLastGapResume = coverage.contiguousCount
         }
     }
 

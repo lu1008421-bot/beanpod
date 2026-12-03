@@ -363,6 +363,15 @@ final class BeanStore {
     let card = CardSync()
     @ObservationIgnored private var crypto = CryptoSession()
     @ObservationIgnored private var job: PullJob?
+    /// 断点、片段和队列都放在数据根的 Transfers/ 下。
+    @ObservationIgnored private lazy var transferStore = TransferStore(
+        root: dataRoot.appendingPathComponent("Transfers", isDirectory: true))
+    /// 启动时读到的用户原有任务；连接并核对设备清单后再恢复。
+    @ObservationIgnored private var persistedTasks: [TransferTaskRecord] = []
+    /// 检查点串行链：保证写入顺序与确认的连续范围一致。
+    @ObservationIgnored private var checkpointSerial: Task<Void, Never>?
+    @ObservationIgnored private var checkpointInFlight = false
+    @ObservationIgnored private var lastCheckpointAt = Date.distantPast
     /// 连接、任务、续传尝试的代次：异步解析回主线程时用它挡住旧任务的数据。
     @ObservationIgnored private var connectionGeneration: UInt32 = 0
     @ObservationIgnored private var taskGeneration: UInt32 = 0
@@ -398,14 +407,21 @@ final class BeanStore {
         var transfer: FileTransfer
         var decryptor: FileDecryptor?
         let started = Date.now
+        var createdAt: Date
+        var queueIndex: Int
         /// 带标记的切片序号：录音时在录音豆上按过标记键的位置。
         var marks: Set<UInt32> = []
+        /// 已确认写进 .part 的连续字节数；只有检查点提交成功才前进。
+        var persistedBytes = 0
+        /// 连续无进展的重试预算，跨会话记在队列记录里。
+        var retryBudget = RetryBudget()
         var id: UInt32 { transfer.fileID }
     }
 
     /// 示例数据模式（启动参数 -demo）：用 BeanPod/Demo/Recordings 里的示例录音库，不连蓝牙、不开 MCP、不同步飞书。
     /// 给 README 截图用，不碰真实录音（示例库由 scripts/make-demo-library.py 生成）。
-    nonisolated static let demo = BeanPodPaths.isQA || CommandLine.arguments.contains("-demo")
+    nonisolated static let demo = (BeanPodPaths.isQA && !CommandLine.arguments.contains("-qa-device"))
+        || CommandLine.arguments.contains("-demo")
         || ProcessInfo.processInfo.environment["BEANPOD_DEMO"] == "1"
 
     /// 隔离数据根目录：启动参数 `-data-dir <绝对路径>`（优先）或环境变量 `BEANPOD_DATA_DIR`。
@@ -452,6 +468,8 @@ final class BeanStore {
 
     init() {
         loadLibrary()
+        // 上次退出时的下载队列在第一次列文件前就要拿到；示例模式不碰正式/示例库的断点。
+        persistedTasks = Self.demo ? [] : transferStore.loadQueue()
         loadTrash()
         loadProjects()
         loadPeople()
@@ -464,13 +482,14 @@ final class BeanStore {
         refreshASRAvailability()
         watchInbox()
         #if os(macOS)
-        if !Self.demo {
+        if !Self.demo, !BeanPodPaths.isQA {
             installCLI()
             if settings.httpMCPEnabled { startMCPServer() }
         }
         terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.flushLibrarySync()   // 300 ms 防抖窗口内的修改也在退出前落盘
+                self?.flushTransfersSync()  // 正常退出：最后一个检查点和队列同步落盘
                 if !Self.demo { self?.stopMCPServer() }
             }
         }
@@ -538,7 +557,12 @@ final class BeanStore {
     /// 把一条录音从下载里拿掉：排着队的取消排队，正在传的停下。
     func dropFromDownloads(_ id: UInt32) {
         queue.removeAll { $0 == id }
-        if job?.id == id { cancelPull(id) }
+        if job?.id == id {
+            cancelPull(id)
+        } else {
+            upsertRecord(id, state: .cancelled, reason: "cancelled")
+            savePersistedTasks()
+        }
     }
     /// 这条录音是不是在排队等下载（蓝牙的队列，或者这一次快传里还没轮到的）。
     func isQueued(_ id: UInt32) -> Bool {
@@ -557,7 +581,11 @@ final class BeanStore {
         guard new == .ready else {
             connectionGeneration &+= 1
             // 正在保存时不打断：文件已经收齐，落盘不依赖蓝牙。
-            if let job, !job.transfer.state.isSaving { failPull(job.id, String(localized: "连接断开，下载中断")) }
+            if let job, !job.transfer.state.isSaving { suspendPull(job.id) }
+            // 排队的任务连同顺序一起落到 Transfers/queue.json，回连后恢复；不依赖自动下载开关。
+            if !Self.demo {
+                for id in queue { upsertRecord(id, state: .waitingForDevice, reason: "disconnected") }
+            }
             // 录音中断线：实时字幕收个尾关掉。不关的话它会一直挂着，以后每次录音都开不起来
             if liveActive { Task { await endLiveTranscript() } }
             queue.removeAll()
@@ -793,9 +821,35 @@ final class BeanStore {
 
     // MARK: 收包
 
+    /// 日志只记类型、编号、长度和必要的结果码；密钥协商、文件头、列表和切片载荷都不落日志。
+    private func describe(_ p: Packet) -> String {
+        switch (p.type, p.id) {
+        case (0x2E, 0x01):
+            return "密钥协商回包（载荷不记录，\(p.raw.count) 字节）"
+        case (0x1A, 0x07):
+            let id = p.raw.count >= 13 ? p.raw.u32le(9) : 0
+            let units = p.raw.count >= 17 ? p.raw.u32le(13) : 0
+            let code = p.raw.count > 95 ? p.raw[95] : 0xFF
+            return "文件头 文件 \(id) 长度单元 \(units) 结果码 \(code)"
+        case (0x1A, 0x0A):
+            let id = p.raw.count >= 18 ? p.raw.u32le(14) : 0
+            let ms = p.raw.count >= 14 ? p.raw.u32le(10) : 0
+            return "结束通知 文件 \(id) 时长 \(ms) 毫秒"
+        case (0x1A, 0x08), (0x1A, 0x12):
+            return "切片包（载荷不记录，\(p.raw.count) 字节）"
+        case (0x1A, 0x0E), (0x1B, 0x0E):
+            return "文件列表（载荷不记录，\(p.raw.count) 字节）"
+        case (0x1A, 0x06):
+            let id = p.raw.count >= 13 ? p.raw.u32le(9) : 0
+            return "录音状态 文件 \(id)"
+        default:
+            return "type \(String(format: "%02X", p.type)) id \(String(format: "%02X", p.id)) 长 \(p.raw.count)（载荷不记录）"
+        }
+    }
+
     private func handle(_ p: Packet) {
         let isSlice = p.matches(0x1A, 0x08) || p.matches(0x1A, 0x12)
-        if !isSlice { addLog("← \(p.raw.prefix(96).hex)\(p.raw.count > 96 ? " …(\(p.raw.count) 字节)" : "")") }
+        if !isSlice { addLog("← \(describe(p))") }
 
         switch (p.type, p.id) {
         case (0x01, 0x01):
@@ -922,7 +976,7 @@ final class BeanStore {
         case (0x1A, 0x08) where live != nil && job == nil, (0x1A, 0x12) where live != nil && job == nil:
             guard var l = live else { return }
             l.packets += 1
-            if l.packets <= 2 { addLog("← 实时切片 #\(l.packets) 长 \(p.raw.count)：\(p.raw.prefix(24).hex)") }
+            if l.packets <= 2 { addLog("← 实时切片 #\(l.packets) 长 \(p.raw.count)（载荷不记录）") }
             for s in Slice.parse(p) where l.frames[s.sequence] == nil && s.sequence < 400_000 {
                 l.frames[s.sequence] = l.decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data
                 if s.marked, !l.scratch { addMark(Double(s.sequence) * 0.02) }
@@ -979,6 +1033,8 @@ final class BeanStore {
                     // 代次不一致说明这是旧任务/旧尝试的回调，不能写进当前任务。
                     guard var cur = self.job, cur.id == expectedID,
                           cur.transfer.generation == generation else { return }
+                    let beforeSlices = cur.transfer.coverage.contiguousCount
+                    let beforeConflicts = cur.transfer.coverage.conflictCount
                     var accepted = 0
                     for slice in slices {
                         switch cur.transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.bytes,
@@ -997,7 +1053,15 @@ final class BeanStore {
                         }
                     }
                     for m in marks { cur.marks.insert(m) }
+                    if cur.transfer.coverage.contiguousCount > beforeSlices { cur.retryBudget.reset() }
                     self.job = cur
+                    // 从磁盘断点续传时，重叠片内容不一致就不能混拼。
+                    if cur.transfer.resumedFromCheckpoint,
+                       cur.transfer.coverage.conflictCount > beforeConflicts {
+                        self.pausePull(cur.id, .contentMismatch)
+                        return
+                    }
+                    self.maybeCheckpoint(cur.id)
                     let now = Date.now
                     if now.timeIntervalSince(self.lastPullPublish) >= 0.25 {
                         self.lastPullPublish = now
@@ -1108,9 +1172,29 @@ final class BeanStore {
             lastDeviceFiles = now
             deletedOnDevice.formIntersection(now)
         }
+        restorePersistedTasks(remote: remote, complete: complete)
         if pullWhenListed { pullWhenListed = false; syncOnConnect = false; downloadAll() }
         syncAfterConnect()
         sweepScratch(remote: Set(remote.keys))
+    }
+
+    /// 重启/重连后：用设备清单核对原有任务，再按用户原来的顺序恢复。
+    /// 不依赖自动下载开关；主动取消、用户暂停、连续失败的任务不会自动重启。
+    private func restorePersistedTasks(remote: [UInt32: RemoteFile], complete: Bool) {
+        // 清单超时时只有一部分，不能据此判定「源文件不存在」。
+        guard complete, !Self.demo, link == .ready else { return }
+        let identities = remote.mapValues {
+            RemoteFileIdentity(fileID: $0.id, durationMs: $0.durationMs, audioBytes: $0.audioBytes)
+        }
+        let plan = TransferRestorePolicy.plan(records: persistedTasks, deviceID: deviceIdentity,
+                                              remote: identities, activeFileID: activeFileID)
+        persistedTasks = plan.records
+        savePersistedTasks()
+        guard !plan.resumeOrder.isEmpty else { return }
+        let keep = queue.filter { !plan.resumeOrder.contains($0) && $0 != job?.id }
+        queue = plan.resumeOrder.filter { $0 != job?.id } + keep
+        addLog("恢复上次未完成的下载 \(plan.resumeOrder.count) 条：\(plan.resumeOrder.map(String.init).joined(separator: " "))")
+        startNextPull()
     }
 
     /// 连上后第一份清单回来时一定说一句：有新录音（自动同步那边会说「开始同步」）、都同步过了、
@@ -1149,7 +1233,7 @@ final class BeanStore {
         if !pending.isEmpty {
             addLog("刚连上，自动同步 \(pending.count) 条还没下载的录音")
             announce("arrow.down.circle.fill", String(localized: "录音豆里有 \(pending.count) 条新录音，开始同步"), body: String(localized: "下载完会自动转写整理。"))
-            pending.forEach { download($0.id) }
+            pending.filter { !isBlockedAutomatically($0.id) }.forEach { download($0.id) }
         } else if open != 0, recordings.contains(where: { $0.id == open && !$0.downloaded }) {
             toast("pause.circle.fill", String(localized: "录音豆里有一条还没结束的录音，点「结束」后会同步过来"))
         }
@@ -1171,32 +1255,89 @@ final class BeanStore {
     func download(_ id: UInt32) {
         guard link == .ready, !queue.contains(id), job?.id != id,
               recordings.contains(where: { $0.id == id && $0.onDevice && !$0.downloaded && !$0.inProgress }) else { return }
+        // 显式重试：清掉连续无进展计数，把任务重新排到队尾。
+        let index = (persistedTasks.map(\.queueIndex).max() ?? 0) + 1
+        upsertRecord(id, state: .queued, reason: nil, queueIndex: index, noProgress: 0)
+        savePersistedTasks()
         queue.append(id)
         startNextPull()
     }
 
-    func downloadAll() { recordings.filter { $0.onDevice && !$0.downloaded && !$0.inProgress }.forEach { download($0.id) } }
+    func downloadAll() {
+        recordings.filter { $0.onDevice && !$0.downloaded && !$0.inProgress && !isBlockedAutomatically($0.id) }
+            .forEach { download($0.id) }
+    }
+
+    /// 自动下载/恢复不能把用户取消、暂停或连续失败的任务重新拉起来。
+    private func isBlockedAutomatically(_ id: UInt32) -> Bool {
+        guard let record = record(for: id) else { return false }
+        return switch record.state {
+        case .cancelled, .pausedByUser, .retryPaused, .sourceMissing, .sourceChanged: true
+        case .queued, .receiving, .waitingForDevice: false
+        }
+    }
+
+    /// 用户主动暂停下载：保留片段，不自动重启。
+    func pauseDownload(_ id: UInt32) {
+        if job?.id == id {
+            pausePull(id, .userPaused)
+            return
+        }
+        queue.removeAll { $0 == id }
+        upsertRecord(id, state: .pausedByUser, reason: "userPaused")
+        savePersistedTasks()
+    }
 
     func cancelDownloads() {
+        let queued = queue
         queue.removeAll()
         if let job { cancelPull(job.id) }
+        for id in queued { upsertRecord(id, state: .cancelled, reason: "cancelled") }
+        savePersistedTasks()
+    }
+
+    /// 明确操作：放弃这条任务的断点并清理它的临时片段。只动这个任务。
+    func abandonTransfer(_ id: UInt32) {
+        if let running = job, running.id == id {
+            job?.transfer.cancel()
+            job = nil; pull = nil
+            stopBeforeNextPull = false
+            ble.send(Command.stopTransfer())
+        }
+        queue.removeAll { $0 == id }
+        removeRecord(id)
+        savePersistedTasks()
+        Task { [weak self] in
+            guard let self else { return }
+            // 等已经排队/进行中的检查点写完，再删这个任务目录，避免删完又被补写。
+            await self.checkpointSerial?.value
+            self.transferStore.discard(deviceID: self.deviceIdentity, fileID: id)
+        }
+        addLog("已放弃下载并清理临时片段：\(id)")
     }
 
     private func startNextPull() {
         guard job == nil, link == .ready, !queue.isEmpty else { return }
         let id = queue.removeFirst()
         guard let rec = recordings.first(where: { $0.id == id }) else { return startNextPull() }
+        let stored = record(for: id)
         taskGeneration &+= 1
         let generation = TransferGeneration(connection: connectionGeneration, task: taskGeneration)
         var transfer = FileTransfer(fileID: id, expectedBytes: rec.size > 0 ? Int(rec.size) : nil,
                                     generation: generation)
         transfer.beginAttempt(generation)
-        job = PullJob(transfer: transfer)
+        job = PullJob(transfer: transfer,
+                      createdAt: stored?.createdAt ?? .now,
+                      queueIndex: stored?.queueIndex ?? 0,
+                      retryBudget: RetryBudget(consecutiveNoProgress: stored?.noProgressAttempts ?? 0))
+        upsertRecord(id, state: .receiving, reason: nil)
+        savePersistedTasks()
         pull = PullProgress(id: id, received: 0, expected: Int(rec.size))
         Task { [weak self] in
             guard let self else { return }
             // 接收屏障：上一条的切片先全部在串行队列上走完，再请求新文件。
             await self.drainAssemblyQueue()
+            await self.checkpointSerial?.value
             guard self.job?.id == id else { return }
             // 上一条没有正常收完：让上一轮先彻底停下，再请求新文件。
             // 切片本身没有 fileID，这一步只能减少旧流混入；设备是否真的换流必须真机验证。
@@ -1205,7 +1346,30 @@ final class BeanStore {
                 try? await Task.sleep(for: .milliseconds(400))
                 guard self.job?.id == id, self.link == .ready else { return }
             }
-            self.ble.send(Command.pullFile(id))
+
+            // 读磁盘断点。只信任检查点里的连续范围；sidecar 和片段对不上就从 0 开始。
+            let device = self.deviceIdentity
+            var offsetUnits: UInt32 = 0
+            if self.transferStore.partialByteCount(deviceID: device, fileID: id) > 0 {
+                if let checkpoint = await self.transferStore.load(deviceID: device, fileID: id),
+                   !checkpoint.data.isEmpty {
+                    var resumed = FileTransfer(fileID: id,
+                                               expectedBytes: rec.size > 0 ? Int(rec.size) : nil,
+                                               generation: generation,
+                                               resumingFrom: [UInt8](checkpoint.data))
+                    resumed.beginAttempt(generation)
+                    guard var cur = self.job else { return }
+                    cur.transfer = resumed
+                    cur.persistedBytes = checkpoint.data.count
+                    self.job = cur
+                    offsetUnits = ResumeOverlap.requestUnits(
+                        contiguousSlices: checkpoint.checkpoint.contiguousSlices)
+                    self.addLog("从断点续传 \(id)：连续 \(checkpoint.checkpoint.contiguousSlices) 片，请求偏移 \(offsetUnits)（166 字节单元）")
+                } else {
+                    self.addLog("断点不可用（sidecar 损坏或片段不完整），从 0 重新开始并覆盖旧片段：\(id)")
+                }
+            }
+            self.ble.send(Command.pullFile(id, offset: offsetUnits))
             self.monitorPull(id)
         }
     }
@@ -1215,6 +1379,152 @@ final class BeanStore {
         await withCheckedContinuation { continuation in
             pullQueue.async { continuation.resume() }
         }
+    }
+
+    // MARK: 断点与队列
+
+    private var deviceIdentity: String {
+        DeviceIdentity.hash(ble.stableDeviceKey ?? "unknown-device")
+    }
+
+    private func record(for id: UInt32) -> TransferTaskRecord? {
+        persistedTasks.first { $0.deviceID == deviceIdentity && $0.fileID == id }
+    }
+
+    private func upsertRecord(
+        _ id: UInt32,
+        state: TransferTaskState,
+        reason: String? = nil,
+        queueIndex: Int? = nil,
+        noProgress: Int? = nil
+    ) {
+        guard !Self.demo else { return }
+        let device = deviceIdentity
+        let rec = recordings.first { $0.id == id }
+        if let i = persistedTasks.firstIndex(where: { $0.deviceID == device && $0.fileID == id }) {
+            persistedTasks[i].state = state
+            persistedTasks[i].reason = reason
+            persistedTasks[i].updatedAt = .now
+            if let queueIndex { persistedTasks[i].queueIndex = queueIndex }
+            if let noProgress { persistedTasks[i].noProgressAttempts = noProgress }
+            if let rec {
+                if rec.size > 0 { persistedTasks[i].expectedBytes = Int(rec.size) }
+                if rec.duration > 0 { persistedTasks[i].durationMs = UInt32(rec.duration * 1000) }
+            }
+        } else {
+            persistedTasks.append(TransferTaskRecord(
+                deviceID: device,
+                fileID: id,
+                expectedBytes: rec.flatMap { $0.size > 0 ? Int($0.size) : nil },
+                durationMs: rec.flatMap { $0.duration > 0 ? UInt32($0.duration * 1000) : nil },
+                createdAt: .now,
+                queueIndex: queueIndex ?? ((persistedTasks.map(\.queueIndex).max() ?? 0) + 1),
+                state: state,
+                noProgressAttempts: noProgress ?? 0,
+                reason: reason
+            ))
+        }
+    }
+
+    private func removeRecord(_ id: UInt32) {
+        let device = deviceIdentity
+        persistedTasks.removeAll { $0.deviceID == device && $0.fileID == id }
+    }
+
+    private func savePersistedTasks() {
+        guard !Self.demo else { return }
+        transferStore.saveQueue(persistedTasks)
+    }
+
+    /// 检查点只写到「从 0 起连续」的部分；缺口后的片留在内存，不写进进度。
+    private func checkpointRequest(_ j: PullJob) -> CheckpointUpdate? {
+        let contiguous = j.transfer.coverage.contiguousData
+        guard contiguous.count > j.persistedBytes else { return nil }
+        let rec = recordings.first { $0.id == j.id }
+        return CheckpointUpdate(
+            deviceID: deviceIdentity,
+            fileID: j.id,
+            expectedBytes: j.transfer.expectedBytes,
+            expectedSlices: j.transfer.expectedSlices,
+            durationMs: rec.flatMap { $0.duration > 0 ? UInt32($0.duration * 1000) : nil },
+            createdAt: j.createdAt,
+            startOffset: j.persistedBytes,
+            contiguousSlices: j.transfer.coverage.contiguousCount,
+            newBytes: Data(contiguous[j.persistedBytes...])
+        )
+    }
+
+    /// 约 1 秒一次；写盘成功后才确认新的连续范围，失败时下一次从同一位置重试。
+    private func maybeCheckpoint(_ id: UInt32) {
+        guard let j = job, j.id == id, !checkpointInFlight,
+              Date.now.timeIntervalSince(lastCheckpointAt) >= 1,
+              let request = checkpointRequest(j) else { return }
+        lastCheckpointAt = .now
+        checkpointInFlight = true
+        let confirmedBytes = request.startOffset + request.newBytes.count
+        let previous = checkpointSerial
+        let store = transferStore
+        checkpointSerial = Task { [weak self] in
+            _ = await previous?.value
+            do {
+                let checkpoint = try await store.writeCheckpoint(request)
+                guard let self else { return }
+                self.checkpointInFlight = false
+                if var cur = self.job, cur.id == id, cur.persistedBytes == request.startOffset {
+                    cur.persistedBytes = confirmedBytes
+                    self.job = cur
+                }
+                self.addLog("检查点：连续 \(checkpoint.contiguousSlices) 片，写盘 \(String(format: "%.1f", checkpoint.writeMillis)) ms")
+            } catch {
+                guard let self else { return }
+                self.checkpointInFlight = false
+                self.addLog("检查点写入失败，保留断点稍后重试：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 收尾、断线、取消前把最后一段落盘。失败不阻断后续状态迁移。
+    @discardableResult
+    private func flushCheckpoint(_ j: PullJob) async -> Bool {
+        guard let request = checkpointRequest(j) else { return true }
+        let previous = checkpointSerial
+        let store = transferStore
+        let write = Task { () -> Bool in
+            _ = await previous?.value
+            do {
+                _ = try await store.writeCheckpoint(request)
+                return true
+            } catch {
+                return false
+            }
+        }
+        checkpointSerial = Task { _ = await write.value }
+        return await write.value
+    }
+
+    /// 正常退出：把当前连续范围同步写进检查点，并同步写队列。
+    private func flushTransfersSync() {
+        guard !Self.demo else { return }
+        if let job, let request = checkpointRequest(job) {
+            _ = try? transferStore.writeCheckpointSynchronously(request)
+        }
+        transferStore.saveQueueSynchronously(persistedTasks)
+    }
+
+    /// 意外断线：保留片段和连续范围，状态改为「等待设备」，不当作失败。
+    private func suspendPull(_ id: UInt32) {
+        guard let j = job, j.id == id else { return }
+        var paused = j
+        paused.transfer.pause(.awaitingReconnect)
+        job = nil; pull = nil
+        stopBeforeNextPull = true
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.flushCheckpoint(paused)
+            self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
+            self.savePersistedTasks()
+        }
+        addLog("连接断开：保留断点 \(paused.transfer.coverage.contiguousCount) 片，等待设备回来")
     }
 
     private func monitorPull(_ id: UInt32) {
@@ -1231,6 +1541,7 @@ final class BeanStore {
     /// 连续没有进展才进入可恢复暂停。
     private func observePull(_ id: UInt32) {
         guard var j = job, j.id == id else { return }
+        maybeCheckpoint(id)
         let idle = Date.now.timeIntervalSince(j.transfer.lastActivity)
         let decision = j.transfer.observe(idleFor: idle, backlog: assemblyBacklog)
         switch decision {
@@ -1275,11 +1586,18 @@ final class BeanStore {
         addLog("收齐：连续 \(j.transfer.coverage.contiguousCount) 片，\(data.count) / \(j.transfer.expectedBytes ?? 0) 字节，结束通知已核对")
         Task { [weak self] in
             guard let self else { return }
+            // 保存前先把最后一段落盘：保存失败时还能从断点重试。
+            _ = await self.flushCheckpoint(j)
             let ok = await self.storeAudioAsync(id: id, data: data, sliceMarks: marks,
                                                 expectedDuration: expectedDuration)
             guard self.job?.id == id else { return }
             self.job = nil
-            if ok { self.recordSuccessfulTiming("transfer.ble", started: started) }
+            if ok {
+                self.recordSuccessfulTiming("transfer.ble", started: started)
+            } else {
+                self.upsertRecord(id, state: .retryPaused, reason: "saveFailed")
+            }
+            self.savePersistedTasks()
             guard !self.queue.isEmpty else { return }
             // 还有下一条要下：让设备歇一秒半再要，不然它容易只回文件头
             try? await Task.sleep(for: .seconds(1.5))
@@ -1287,21 +1605,60 @@ final class BeanStore {
         }
     }
 
-    /// 可恢复暂停：不保存、不标完成，也不自动回连重启。
+    /// 可恢复暂停：保留片段，不保存、不标完成，也不自动回连重启。
     private func pausePull(_ id: UInt32, _ reason: TransferPauseReason) {
         guard var j = job, j.id == id else { return }
         j.transfer.pause(reason)
+        var budget = j.retryBudget
+        let exhausted: Bool
+        switch reason {
+        case .contentMismatch, .checkpointUnreadable:
+            _ = budget.record(progressed: false)
+            exhausted = true
+        case .awaitingReconnect, .userPaused:
+            exhausted = false
+        case .stalled, .missingSlices:
+            exhausted = budget.record(progressed: false)
+        }
+        let snapshot = j
         job = nil; pull = nil
         stopBeforeNextPull = true
         ble.send(Command.stopTransfer())
+
         let detail: String
+        let state: TransferTaskState
+        let reasonCode: String
         switch reason {
         case .awaitingReconnect:
-            detail = String(localized: "连接断开了。录音还在录音豆里，重新连上后再点下载。")
+            detail = String(localized: "连接断开了。断点已保留，重新连上后会接着传。")
+            state = .waitingForDevice; reasonCode = "disconnected"
         case .stalled(let attempts):
-            detail = String(localized: "连续 \(attempts) 次没有收到新的音频。录音还在录音豆里，把录音豆靠近电脑后再点下载。")
+            detail = String(localized: "连续 \(attempts) 次没有收到新的音频。断点已保留，把录音豆靠近电脑后再点下载。")
+            state = exhausted ? .retryPaused : .queued; reasonCode = "stalled"
         case .missingSlices(let count):
-            detail = String(localized: "设备说传完了，但从头开始还缺 \(count) 片。录音还在录音豆里，没有丢失，可以重新下载。")
+            detail = String(localized: "设备说传完了，但从头开始还缺 \(count) 片。断点已保留，可以重新下载。")
+            state = exhausted ? .retryPaused : .queued; reasonCode = "missingSlices"
+        case .checkpointUnreadable:
+            detail = String(localized: "磁盘上的断点损坏了。片段还在，可以重试；如果仍失败，请放弃后重新下载。")
+            state = .retryPaused; reasonCode = "checkpointCorrupt"
+        case .contentMismatch:
+            detail = String(localized: "续传校验发现内容和已存片段不一致，已保留原片段、没有混拼。请重试；若仍失败，请放弃后重新下载。")
+            state = .sourceChanged; reasonCode = "overlapMismatch"
+        case .userPaused:
+            detail = String(localized: "已暂停下载。断点已保留，再点下载会从断点继续。")
+            state = .pausedByUser; reasonCode = "userPaused"
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.flushCheckpoint(snapshot)
+            self.upsertRecord(id, state: state, reason: reasonCode,
+                              noProgress: budget.consecutiveNoProgress)
+            self.savePersistedTasks()
+        }
+        if case .userPaused = reason {
+            addLog("用户暂停下载 \(id)：保留断点 \(snapshot.transfer.coverage.contiguousCount) 片")
+            return
         }
         let rec = recordings.first { $0.id == id }
         recordTaskFailure(TaskFailure(kind: .download,
@@ -1312,13 +1669,20 @@ final class BeanStore {
         addLog("下载暂停（可恢复）：\(detail)")
     }
 
-    /// 主动取消：保留设备上的录音，不自动回连重启。
+    /// 主动取消：保留设备上的录音和片段，不自动回连重启。
     private func cancelPull(_ id: UInt32) {
         guard var j = job, j.id == id else { return }
         j.transfer.cancel()
+        let snapshot = j
         job = nil; pull = nil
         stopBeforeNextPull = false
         ble.send(Command.stopTransfer())
+        upsertRecord(id, state: .cancelled, reason: "cancelled")
+        savePersistedTasks()
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.flushCheckpoint(snapshot)
+        }
         addLog("已取消下载 \(id)")
         startNextPull()
     }
@@ -1355,6 +1719,12 @@ final class BeanStore {
                 if !recordings[i].marks.isEmpty { addLog("这条录音有 \(recordings[i].marks.count) 个重点标记") }
             }
             saveLibrary()
+            if !Self.demo {
+                // 成功提交后只清理这个任务的片段和队列记录（Wi‑Fi 路径也复用这里）。
+                transferStore.discard(deviceID: deviceIdentity, fileID: id)
+                removeRecord(id)
+                savePersistedTasks()
+            }
             if processNow, settings.autoProcess { process(id) }
             return true
         case .failure(let error):
@@ -1438,10 +1808,35 @@ final class BeanStore {
 
     private func failPull(_ id: UInt32, _ message: String?, failure: TransferFailure? = nil) {
         guard var j = job, j.id == id else { return }
-        j.transfer.fail(failure ?? .other(message ?? ""))
+        let value = failure ?? .other(message ?? "")
+        j.transfer.fail(value)
+        let snapshot = j
         job = nil; pull = nil
         stopBeforeNextPull = true
         ble.send(Command.stopTransfer())
+
+        let state: TransferTaskState
+        let reasonCode: String
+        switch value {
+        case .fileHeadMismatch:
+            state = .sourceChanged; reasonCode = "fileHeadMismatch"
+        case .fileHeadRejected(let code):
+            state = code == 1 ? .sourceMissing : .retryPaused
+            reasonCode = "fileHeadRejected:\(code)"
+        case .keyNotReady:
+            state = .queued; reasonCode = "keyNotReady"
+        case .unknownLength:
+            state = .retryPaused; reasonCode = "unknownLength"
+        case .coverageIncomplete, .endMismatch, .endWithoutFileHead, .decodeFailed, .saveFailed, .other:
+            state = .queued; reasonCode = "failed"
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.flushCheckpoint(snapshot)
+            self.upsertRecord(id, state: state, reason: reasonCode)
+            self.savePersistedTasks()
+        }
+
         if let message {
             let rec = recordings.first { $0.id == id }
             recordTaskFailure(TaskFailure(kind: .download,
