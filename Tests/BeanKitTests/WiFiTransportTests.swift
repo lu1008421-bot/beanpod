@@ -241,13 +241,13 @@ struct WiFiTransportTests {
         #expect(aInitial.connected)
         for number in 1...2 {
             if case .closed = await connection.next() {} else { Issue.record("文件 A 应读到断线") }
-            let outcome = await fileA.reconnectAfterDrop(persist: { true })
+            let outcome = fileA.beginReconnect(afterPersisting: true)
             #expect(outcome == .reconnected(number: number))
             let report = await connection.connect(maxAttempts: 1)
             #expect(report.connected)
         }
         if case .closed = await connection.next() {} else { Issue.record("文件 A 应读到断线") }
-        let exhausted = await fileA.reconnectAfterDrop(persist: { true })
+        let exhausted = fileA.beginReconnect(afterPersisting: true)
         #expect(exhausted == .budgetExhausted)
         #expect(!connection.isConnected)
         #expect(factory.createdCount == 3)
@@ -313,7 +313,8 @@ struct WiFiTransportTests {
         if case .closed = await connection.next() {} else { Issue.record("文件 B 第一次断线") }
         #expect(transfer.coverage.contiguousCount == 12)
 
-        let firstReconnect = await fileB.reconnectAfterDrop(persist: { await persist(from: 10) })
+        let firstPersisted = await persist(from: 10)
+        let firstReconnect = fileB.beginReconnect(afterPersisting: firstPersisted)
         #expect(firstReconnect == .reconnected(number: 1))
         #expect((await connection.connect(maxAttempts: 1)).connected)
         connection.request(fileID: fileID, contiguousSlices: transfer.coverage.contiguousCount)
@@ -329,7 +330,8 @@ struct WiFiTransportTests {
         if case .closed = await connection.next() {} else { Issue.record("文件 B 第二次断线") }
         #expect(transfer.coverage.contiguousCount == 14)
 
-        let secondReconnect = await fileB.reconnectAfterDrop(persist: { await persist(from: 12) })
+        let secondPersisted = await persist(from: 12)
+        let secondReconnect = fileB.beginReconnect(afterPersisting: secondPersisted)
         #expect(secondReconnect == .reconnected(number: 2))
         #expect((await connection.connect(maxAttempts: 1)).connected)
         connection.request(fileID: fileID, contiguousSlices: transfer.coverage.contiguousCount)

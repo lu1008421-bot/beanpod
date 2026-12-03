@@ -505,10 +505,9 @@ extension BeanStore {
                 if done || skip || cancelled { break attempt }
                 // 断线：socket 已被 WiFiConnection 关掉并丢弃。先落检查点（最后 ≤1 秒的数据），
                 // 再判断本文件的重连预算；即使预算刚好耗尽，最近的进展也已经在磁盘上。
-                switch await file.reconnectAfterDrop(persist: {
-                    await state.persist(store: transferStore, deviceID: device,
-                                        durationMs: remote.durationMs, createdAt: t0)
-                }) {
+                let persisted = await state.persist(store: transferStore, deviceID: device,
+                                                    durationMs: remote.durationMs, createdAt: t0)
+                switch file.beginReconnect(afterPersisting: persisted) {
                 case .checkpointFailed:
                     lastFailure = String(localized: "检查点写入失败")
                     break attempt

@@ -185,11 +185,11 @@ public final class WiFiFileSession: @unchecked Sendable {
 
     public var reconnectsUsed: Int { connection.reconnectsUsed }
 
-    /// 断线后：先落检查点（保证最后 ≤1 秒的数据已经接近落盘），再判断本文件的重连预算。
-    /// 预算耗尽时检查点也已经写过了，下次从最近的连续断点继续。
+    /// 断线后：调用方先落检查点，再把结果传进来判断本文件的重连预算。
+    /// 顺序由调用点保证——预算耗尽时检查点也已经写过了，下次从最近的连续断点继续。
     @discardableResult
-    public func reconnectAfterDrop(persist: () async -> Bool) async -> ReconnectOutcome {
-        guard await persist() else { return .checkpointFailed }
+    public func beginReconnect(afterPersisting persisted: Bool) -> ReconnectOutcome {
+        guard persisted else { return .checkpointFailed }
         guard connection.beginReconnect() else { return .budgetExhausted }
         return .reconnected(number: connection.reconnectsUsed)
     }
