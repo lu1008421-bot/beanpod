@@ -39,9 +39,28 @@ public final class CryptoSession: @unchecked Sendable {
 
     /// 从文件头回包（0x1A/0x07）里解出这份录音的解密器；没加密或握手未完成时返回 nil。
     public func fileDecryptor(head: FileHead) -> FileDecryptor? {
-        guard let sessionKey,
-              let plain = aesCTR(key: sessionKey, iv: head.sessionNonce, data: head.encryptedKey),
-              plain.count >= 46, plain.prefix(14).elementsEqual(Array("soundcored3200".utf8)) else { return nil }
+        fileKeyFactory()?.decryptor(for: head)
+    }
+
+    /// 把当前会话密钥冻结成一个可跨线程使用的工厂。接收管线在自己的串行队列上解文件密钥，
+    /// 不会回主线程；重连时重新握手会生成新的工厂，旧密钥不会被复用。
+    public func fileKeyFactory() -> FileKeyFactory? {
+        sessionKey.map(FileKeyFactory.init(sessionKey:))
+    }
+}
+
+/// 只持有会话密钥的不可变快照；不包含私钥、文件密钥或 nonce。
+public struct FileKeyFactory: Sendable {
+    private let sessionKey: [UInt8]
+
+    init(sessionKey: [UInt8]) {
+        self.sessionKey = sessionKey
+    }
+
+    public func decryptor(for head: FileHead) -> FileDecryptor? {
+        guard let plain = aesCTR(key: sessionKey, iv: head.sessionNonce, data: head.encryptedKey),
+              plain.count >= 46,
+              plain.prefix(14).elementsEqual(Array("soundcored3200".utf8)) else { return nil }
         return FileDecryptor(key: Array(plain[14..<46]), nonce: head.nonce)
     }
 }

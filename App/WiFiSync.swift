@@ -269,9 +269,12 @@ extension BeanStore {
 
             let complete = expected == 0 || Double(data.count) >= Double(expected) * 0.98
             note("\(id)：\(data.count) / \(expected) 字节，\(String(format: "%.1f", Date.now.timeIntervalSince(t0))) 秒，重连 \(reconnects) 次\(complete ? "" : "，不完整")")
-            if complete, await storeAudioAsync(id: id, data: data, sliceMarks: marks, processNow: false) {
-                stored.append(id)
-                recordSuccessfulTiming("transfer.wifi", started: t0)
+            if complete {
+                let saved = await storeAudioAsync(id: id, data: data, sliceMarks: marks, processNow: false)
+                if saved.ok {
+                    stored.append(id)
+                    recordSuccessfulTiming("transfer.wifi", started: t0)
+                }
             }
             pull = nil
             // 官方客户端在两条之间停 0.6 秒

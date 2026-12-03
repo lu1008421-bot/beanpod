@@ -308,6 +308,7 @@ public final class TransferStore: @unchecked Sendable {
     }
 
     private func writeCheckpointSync(_ update: CheckpointUpdate) throws -> TransferCheckpoint {
+        let started = Date.now
         let directory = taskDirectory(deviceID: update.deviceID, fileID: update.fileID)
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let part = directory.appendingPathComponent("data.part")
@@ -330,7 +331,6 @@ public final class TransferStore: @unchecked Sendable {
             try handle.synchronize()
         }
         let contiguousBytes = update.startOffset + update.newBytes.count
-        let start = Date.now
         let previousCheckpoint: TransferCheckpoint? = readJSON(at: current)
         let checkpoint = TransferCheckpoint(
             deviceID: update.deviceID,
@@ -346,8 +346,8 @@ public final class TransferStore: @unchecked Sendable {
             generation: (previousCheckpoint?.generation ?? 0) &+ 1
         )
         var finalized = checkpoint
-        // 先量一次真实写盘成本，再把耗时写进 sidecar（这次多写一次元数据，代价很小）。
-        finalized.writeMillis = Date.now.timeIntervalSince(start) * 1000
+        // 从进入本函数到 sidecar 落盘的总耗时：包含片段追加、fsync 和元数据替换。
+        finalized.writeMillis = Date.now.timeIntervalSince(started) * 1000
         let data = try Self.encoder.encode(finalized)
         try writeAtomically(data, to: current, keepingPrevious: true, previousOverride: previous)
         return finalized

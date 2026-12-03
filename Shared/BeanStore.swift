@@ -151,10 +151,6 @@ final class BeanStore {
     }
     var loadingList = false
     var pull: PullProgress?
-    /// BLE 切片解析/解密在专用串行队列上做，主线程只收合并后的字节与节流的进度。
-    @ObservationIgnored private let pullQueue = DispatchQueue(label: "com.beanpod.pull", qos: .userInitiated)
-    @ObservationIgnored private var lastPullPublish = Date.distantPast
-    @ObservationIgnored private var lastSliceLog = Date.distantPast
     /// library.json 的后台防抖写盘：主 actor 只做值快照，编码与原子写都在这条队列上。
     @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.beanpod.library-save", qos: .utility)
     @ObservationIgnored private var saveWork: DispatchWorkItem?
@@ -363,22 +359,35 @@ final class BeanStore {
     let card = CardSync()
     @ObservationIgnored private var crypto = CryptoSession()
     @ObservationIgnored private var job: PullJob?
+    /// BLE 回调把完整帧直接送进接收管线，不再逐片回主线程。
+    private nonisolated let receiveSlot = TransferReceiveSlot()
+    /// 上一条管线的接收屏障：换文件前等它把已排队的包处理完。
+    @ObservationIgnored private var lastPipeline: TransferReceivePipeline?
+    /// 正在落盘的任务；此时断线不打断保存。
+    @ObservationIgnored private var savingTransferID: UInt32?
+    /// 正常接收/保存期间阻止空闲系统睡眠；完成、暂停、失败立即释放。
+    @ObservationIgnored private let transferActivity = TransferActivityKeeper()
     /// 断点、片段和队列都放在数据根的 Transfers/ 下。
     @ObservationIgnored private lazy var transferStore = TransferStore(
         root: dataRoot.appendingPathComponent("Transfers", isDirectory: true))
     /// 启动时读到的用户原有任务；连接并核对设备清单后再恢复。
     @ObservationIgnored private var persistedTasks: [TransferTaskRecord] = []
-    /// 检查点串行链：保证写入顺序与确认的连续范围一致。
-    @ObservationIgnored private var checkpointSerial: Task<Void, Never>?
-    @ObservationIgnored private var checkpointInFlight = false
-    @ObservationIgnored private var lastCheckpointAt = Date.distantPast
-    /// 连接、任务、续传尝试的代次：异步解析回主线程时用它挡住旧任务的数据。
+    /// 连接、任务、续传尝试的代次：异步结果回主线程时用它挡住旧任务的数据。
     @ObservationIgnored private var connectionGeneration: UInt32 = 0
     @ObservationIgnored private var taskGeneration: UInt32 = 0
-    /// 已派到接收队列、还没回主线程的包数。停顿观察先看它，不把排队当成传完。
-    @ObservationIgnored private var assemblyBacklog = 0
     /// 上一条没有正常收完：换文件前先让设备停下，再请求新文件。
     @ObservationIgnored private var stopBeforeNextPull = false
+    /// 正在异步读断点/建管线；避免重复进入 startNextPull。
+    @ObservationIgnored private var startingPull = false
+    /// 本次任务最近一次断开的 error domain/code 与恢复原因。
+    @ObservationIgnored private var lastDisconnectError: (domain: String, code: Int)?
+    @ObservationIgnored private var recoveryReason: String?
+    /// 本次任务期间的 BLE 原始通知吞吐与队列延迟。
+    @ObservationIgnored private var blePeakBytesPerSecond = 0.0
+    @ObservationIgnored private var bleRateWeightedSum = 0.0
+    @ObservationIgnored private var bleRateSeconds = 0.0
+    @ObservationIgnored private var bleLatencyWeightedSum = 0.0
+    @ObservationIgnored private var bleLatencyMaximum = 0.0
     @ObservationIgnored private var listPages: [RemoteFile] = []
     @ObservationIgnored private var listPage = 0
     @ObservationIgnored private var activeFileID: UInt32 = 0
@@ -404,18 +413,15 @@ final class BeanStore {
     #endif
 
     private struct PullJob {
-        var transfer: FileTransfer
-        var decryptor: FileDecryptor?
+        /// 串行接收管线：头/切片/结束、解密、覆盖与检查点都在它自己的队列上。
+        var pipeline: TransferReceivePipeline
         let started = Date.now
         var createdAt: Date
         var queueIndex: Int
-        /// 带标记的切片序号：录音时在录音豆上按过标记键的位置。
-        var marks: Set<UInt32> = []
-        /// 已确认写进 .part 的连续字节数；只有检查点提交成功才前进。
-        var persistedBytes = 0
-        /// 连续无进展的重试预算，跨会话记在队列记录里。
+        /// 带标记的切片序号在管线里；主线程只保留重试预算和最近进度。
         var retryBudget = RetryBudget()
-        var id: UInt32 { transfer.fileID }
+        var lastReceivedBytes = 0
+        var id: UInt32 { pipeline.fileID }
     }
 
     /// 示例数据模式（启动参数 -demo）：用 BeanPod/Demo/Recordings 里的示例录音库，不连蓝牙、不开 MCP、不同步飞书。
@@ -466,6 +472,66 @@ final class BeanStore {
         return base.appendingPathComponent(BeanStore.demo ? "BeanPod/Demo" : "BeanPod", isDirectory: true)
     }
 
+    /// 本次启动的短标识；诊断日志用它把同一次运行的多条任务串起来。
+    nonisolated static let sessionID = String(UUID().uuidString.prefix(8)).lowercased()
+
+    nonisolated static var buildLabel: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(version)(\(build))"
+    }
+
+    /// BLE 回调在 bleQueue 上调用：传输帧直接进接收管线，其余控制帧按 FIFO 回主线程。
+    private nonisolated func route(_ packet: Packet) {
+        if receiveSlot.ingest(packet) { return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.handle(packet) }
+        }
+    }
+
+    private func recordBLETelemetry(_ telemetry: BLETelemetry) {
+        guard job != nil, telemetry.seconds > 0 else { return }
+        blePeakBytesPerSecond = max(blePeakBytesPerSecond, telemetry.bytesPerSecond)
+        bleRateWeightedSum += telemetry.bytesPerSecond * telemetry.seconds
+        bleRateSeconds += telemetry.seconds
+        bleLatencyWeightedSum += telemetry.averageQueueLatencyMillis * telemetry.seconds
+        bleLatencyMaximum = max(bleLatencyMaximum, telemetry.maximumQueueLatencyMillis)
+    }
+
+    private func recordDisconnect(domain: String?, code: Int) {
+        guard let domain else { return }
+        lastDisconnectError = (domain, code)
+    }
+
+    private func startWakeObserver() {
+        #if os(macOS)
+        let center = NSWorkspace.shared.notificationCenter
+        _ = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.transferActivity.end()
+                self.addLog("系统将要睡眠：释放活动断言，不阻止主动睡眠；连接中断按断点恢复")
+            }
+        }
+        _ = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.addLog("系统已唤醒，检查蓝牙连接和断点")
+                if self.job != nil {
+                    self.recoveryReason = "wake"
+                    self.transferActivity.begin()
+                }
+                if self.link == .ready {
+                    self.refreshFiles()
+                } else {
+                    self.ble.reconnect()
+                }
+            }
+        }
+        #endif
+    }
+
     init() {
         loadLibrary()
         // 上次退出时的下载队列在第一次列文件前就要拿到；示例模式不碰正式/示例库的断点。
@@ -508,9 +574,14 @@ final class BeanStore {
         }
         ble.onLink = { [weak self] in self?.linkChanged($0) }
         ble.onFound = { [weak self] in self?.found = $0; self?.autoConnectIfObvious() }
-        ble.onPacket = { [weak self] in self?.handle($0) }
+        ble.onPacket = { [weak self] packet in self?.route(packet) }
         ble.onLog = { [weak self] in self?.addLog($0) }
+        ble.onWriteError = { [weak self] in self?.addLog($0) }
+        ble.onTelemetry = { [weak self] in self?.recordBLETelemetry($0) }
+        ble.onDisconnectError = { [weak self] domain, code in self?.recordDisconnect(domain: domain, code: code) }
+        addLog("会话 \(Self.sessionID) · 构建 \(Self.buildLabel)")
         guard !Self.demo else { addLog("示例数据模式：\(recordings.count) 条示例录音，不连设备"); return }
+        startWakeObserver()
         ble.start()
         card.attach(self)
         // 没有记住的设备时，一打开就开始找，不用先点进设备页
@@ -581,7 +652,7 @@ final class BeanStore {
         guard new == .ready else {
             connectionGeneration &+= 1
             // 正在保存时不打断：文件已经收齐，落盘不依赖蓝牙。
-            if let job, !job.transfer.state.isSaving { suspendPull(job.id) }
+            if let job, savingTransferID != job.id { suspendPull(job.id) }
             // 排队的任务连同顺序一起落到 Transfers/queue.json，回连后恢复；不依赖自动下载开关。
             if !Self.demo {
                 for id in queue { upsertRecord(id, state: .waitingForDevice, reason: "disconnected") }
@@ -913,6 +984,8 @@ final class BeanStore {
             encryptionReady = crypto.completeHandshake(p)
             addLog(encryptionReady ? "密钥协商成功" : "密钥协商失败")
             syncAfterConnect()
+            // 清单可能比密钥协商先到：队列恢复要等会话密钥就绪，否则接收管线拿不到文件密钥。
+            if encryptionReady { startNextPull() }
         case (0x1B, 0x0E), (0x1A, 0x0E):
             guard loadingList, let page = FileListPage(packet: p) else { return }
             listPages += page.files
@@ -988,137 +1061,11 @@ final class BeanStore {
                 ble.send(Command.stopTransfer())
             }
             live = l
-        case (0x1A, 0x07):
-            guard var j = job, let head = FileHead(packet: p) else { return }
-            let code = p.raw.count > 95 ? p.raw[95] : 0
-            let decryptor = crypto.fileDecryptor(head: head)
-            let generation = j.transfer.generation
-            switch j.transfer.acceptHead(head, statusCode: code, keyAvailable: decryptor != nil,
-                                         generation: generation) {
-            case .accepted:
-                j.decryptor = decryptor
-                job = j
-                addLog("收到文件头：文件 \(head.fileID)，预期 \(j.transfer.expectedBytes.map(String.init) ?? "未知") 字节")
-            case .mismatchedFile(let expected, let got):
-                job = j
-                failPull(expected, String(localized: "设备回的文件不是这一条（回的是 \(got)）。为避免把别的录音拼进来，这次先停下，请重试。"),
-                         failure: .fileHeadMismatch(expected: expected, got: got))
-            case .rejected(let code):
-                job = j
-                failPull(j.id, String(localized: "录音豆没打开这条录音（错误码 \(code)）。它可能还在录、已经被别的设备同步走或读不了，刷新列表后再试。"),
-                         failure: .fileHeadRejected(code: code))
-            case .keyNotReady:
-                job = j
-                failPull(j.id, String(localized: "这条录音的文件密钥没解开。请断开重连后再试。"), failure: .keyNotReady)
-            case .staleGeneration:
-                addLog("忽略旧任务的文件头：\(head.fileID)")
-            }
-        case (0x1A, 0x08), (0x1A, 0x12):
-            guard let j = job else { return }
-            let expectedID = j.id, generation = j.transfer.generation, decryptor = j.decryptor
-            let packet = p
-            assemblyBacklog += 1
-            // 解析 + AES 解密移出主 actor；只有合并后的字节和节流后的进度回到界面。
-            pullQueue.async { [weak self] in
-                var marks: Set<UInt32> = []
-                var slices: [(sequence: UInt32, bytes: [UInt8])] = []
-                for s in Slice.parse(packet) {
-                    if s.marked { marks.insert(s.sequence) }
-                    slices.append((s.sequence, decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data))
-                }
-                let rawCount = packet.raw.count
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.assemblyBacklog = max(0, self.assemblyBacklog - 1)
-                    // 代次不一致说明这是旧任务/旧尝试的回调，不能写进当前任务。
-                    guard var cur = self.job, cur.id == expectedID,
-                          cur.transfer.generation == generation else { return }
-                    let beforeSlices = cur.transfer.coverage.contiguousCount
-                    let beforeConflicts = cur.transfer.coverage.conflictCount
-                    var accepted = 0
-                    for slice in slices {
-                        switch cur.transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.bytes,
-                                                       generation: generation) {
-                        case .accepted: accepted += 1
-                        case .duplicate: break
-                        case .conflict(let sequence):
-                            self.addLog("切片 #\(sequence) 重复但内容不同，保留先到的那片")
-                        case .outOfRange(let sequence):
-                            self.addLog("拒收超出当前文件范围的切片 #\(sequence)")
-                        case .notReady:
-                            self.addLog("文件头/密钥还没就绪，丢弃这包的 \(slices.count) 片")
-                            return
-                        case .staleGeneration:
-                            return
-                        }
-                    }
-                    for m in marks { cur.marks.insert(m) }
-                    if cur.transfer.coverage.contiguousCount > beforeSlices { cur.retryBudget.reset() }
-                    self.job = cur
-                    // 从磁盘断点续传时，重叠片内容不一致就不能混拼。
-                    if cur.transfer.resumedFromCheckpoint,
-                       cur.transfer.coverage.conflictCount > beforeConflicts {
-                        self.pausePull(cur.id, .contentMismatch)
-                        return
-                    }
-                    self.maybeCheckpoint(cur.id)
-                    let now = Date.now
-                    if now.timeIntervalSince(self.lastPullPublish) >= 0.25 {
-                        self.lastPullPublish = now
-                        self.pull = PullProgress(id: cur.id, received: cur.transfer.progressBytes,
-                                                 expected: cur.transfer.expectedBytes ?? 0)
-                    }
-                    if now.timeIntervalSince(self.lastSliceLog) >= 0.25 {
-                        self.lastSliceLog = now
-                        self.addLog("← 切片包 #\(cur.transfer.packetCount) 长 \(rawCount)，连续覆盖 \(cur.transfer.coverage.contiguousCount) 片，新收 \(accepted) 片")
-                    }
-                    // 只有「从 0 起连续 + 本条的结束通知已核对」才算收齐。
-                    if case .ready = cur.transfer.readiness { self.finishPull() }
-                }
-            }
-        case (0x1A, 0x0A):
-            // 排在切片队列后面：确保「传完了」不会抢在前面的切片合并之前执行。
-            pullQueue.async { [weak self] in
-                Task { @MainActor [weak self] in self?.handleFileDone(p) }
-            }
-        default:
+        case (0x1A, 0x07), (0x1A, 0x08), (0x1A, 0x12), (0x1A, 0x0A):
+            // 有下载任务时，文件头/切片/结束帧由接收管线在它自己的串行队列上接管；
+            // 这里只可能是任务已结束后的残留帧，直接忽略，避免回主线程合并大 Data。
             break
-        }
-    }
-
-    /// 结束通知必须带当前文件的编号。任意 1A/0A 帧都不能结束当前任务：
-    /// 文件编号为 0、别的文件、或者文件头还没到，都只是上一条的回声。
-    private func handleFileDone(_ p: Packet) {
-        guard var j = job else { return }
-        let doneID = p.raw.count >= 18 ? p.raw.u32le(14) : 0
-        let durationMs = p.raw.count >= 14 ? p.raw.u32le(10) : 0
-        switch j.transfer.acceptEnd(fileID: doneID, durationMs: durationMs,
-                                    generation: j.transfer.generation) {
-        case .matched:
-            job = j
-            addLog("收到本条的结束通知（\(durationMs) 毫秒），连续覆盖 \(j.transfer.coverage.contiguousCount) 片")
-            switch j.transfer.readiness {
-            case .ready:
-                finishPull()
-            case .unknownLength:
-                failPull(j.id, String(localized: "设备说传完了，但这条录音的总长度不确定，暂时不能确认已经收全。录音还在录音豆里，请重试。"),
-                         failure: .unknownLength)
-            case .waitingForMoreData(let missing):
-                if case .resumeFromGap(let offset) = j.transfer.observe(idleFor: 3, backlog: assemblyBacklog) {
-                    job = j
-                    addLog("结束通知到了但还缺 \(missing) 片，从缺口续传（偏移 \(offset)）")
-                    ble.send(Command.pullFile(j.id, offset: offset))
-                }
-            case .endNotReceived, .notReceiving:
-                job = j
-            }
-        case .mismatched(let expected, let got):
-            addLog("忽略不属于当前文件的结束帧：当前 \(expected)，收到 \(got)")
-        case .unknownFileID:
-            addLog("忽略文件编号为 0 的结束帧（不是真的传完）")
-        case .withoutFileHead:
-            addLog("文件头还没到，忽略结束帧")
-        case .staleGeneration:
+        default:
             break
         }
     }
@@ -1298,86 +1245,192 @@ final class BeanStore {
 
     /// 明确操作：放弃这条任务的断点并清理它的临时片段。只动这个任务。
     func abandonTransfer(_ id: UInt32) {
+        let device = deviceIdentity
         if let running = job, running.id == id {
-            job?.transfer.cancel()
-            job = nil; pull = nil
+            let pipeline = running.pipeline
+            job = nil; pull = nil; savingTransferID = nil
             stopBeforeNextPull = false
+            receiveSlot.deactivate(pipeline)
+            lastPipeline = pipeline
+            transferActivity.end()
             ble.send(Command.stopTransfer())
+            pipeline.stop(flush: false) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.transferStore.discard(deviceID: device, fileID: id)
+                }
+            }
+        } else {
+            transferStore.discard(deviceID: device, fileID: id)
         }
         queue.removeAll { $0 == id }
         removeRecord(id)
         savePersistedTasks()
-        Task { [weak self] in
-            guard let self else { return }
-            // 等已经排队/进行中的检查点写完，再删这个任务目录，避免删完又被补写。
-            await self.checkpointSerial?.value
-            self.transferStore.discard(deviceID: self.deviceIdentity, fileID: id)
-        }
         addLog("已放弃下载并清理临时片段：\(id)")
+        pumpProcessingIfIdle()
     }
 
     private func startNextPull() {
-        guard job == nil, link == .ready, !queue.isEmpty else { return }
+        guard job == nil, !startingPull, link == .ready, encryptionReady, !queue.isEmpty else {
+            pumpProcessingIfIdle()
+            return
+        }
+        startingPull = true
         let id = queue.removeFirst()
-        guard let rec = recordings.first(where: { $0.id == id }) else { return startNextPull() }
+        guard let rec = recordings.first(where: { $0.id == id }) else {
+            startingPull = false
+            return startNextPull()
+        }
         let stored = record(for: id)
         taskGeneration &+= 1
         let generation = TransferGeneration(connection: connectionGeneration, task: taskGeneration)
-        var transfer = FileTransfer(fileID: id, expectedBytes: rec.size > 0 ? Int(rec.size) : nil,
-                                    generation: generation)
-        transfer.beginAttempt(generation)
-        job = PullJob(transfer: transfer,
-                      createdAt: stored?.createdAt ?? .now,
-                      queueIndex: stored?.queueIndex ?? 0,
-                      retryBudget: RetryBudget(consecutiveNoProgress: stored?.noProgressAttempts ?? 0))
         upsertRecord(id, state: .receiving, reason: nil)
         savePersistedTasks()
         pull = PullProgress(id: id, received: 0, expected: Int(rec.size))
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
-            // 接收屏障：上一条的切片先全部在串行队列上走完，再请求新文件。
-            await self.drainAssemblyQueue()
-            await self.checkpointSerial?.value
-            guard self.job?.id == id else { return }
+            defer { self.startingPull = false }
+            // 接收屏障：上一条管线已排队的包先处理完，再请求新文件。
+            await self.lastPipeline?.drain()
+            guard self.job == nil, self.link == .ready, self.encryptionReady else {
+                self.upsertRecord(id, state: .queued, reason: "disconnected")
+                self.savePersistedTasks()
+                return
+            }
             // 上一条没有正常收完：让上一轮先彻底停下，再请求新文件。
             // 切片本身没有 fileID，这一步只能减少旧流混入；设备是否真的换流必须真机验证。
             if self.stopBeforeNextPull {
                 self.stopBeforeNextPull = false
                 try? await Task.sleep(for: .milliseconds(400))
-                guard self.job?.id == id, self.link == .ready else { return }
+                guard self.job == nil, self.link == .ready, self.encryptionReady else { return }
             }
 
             // 读磁盘断点。只信任检查点里的连续范围；sidecar 和片段对不上就从 0 开始。
             let device = self.deviceIdentity
-            var offsetUnits: UInt32 = 0
+            var checkpoint: StoredTransfer?
             if self.transferStore.partialByteCount(deviceID: device, fileID: id) > 0 {
-                if let checkpoint = await self.transferStore.load(deviceID: device, fileID: id),
-                   !checkpoint.data.isEmpty {
-                    var resumed = FileTransfer(fileID: id,
-                                               expectedBytes: rec.size > 0 ? Int(rec.size) : nil,
-                                               generation: generation,
-                                               resumingFrom: [UInt8](checkpoint.data))
-                    resumed.beginAttempt(generation)
-                    guard var cur = self.job else { return }
-                    cur.transfer = resumed
-                    cur.persistedBytes = checkpoint.data.count
-                    self.job = cur
-                    offsetUnits = ResumeOverlap.requestUnits(
-                        contiguousSlices: checkpoint.checkpoint.contiguousSlices)
-                    self.addLog("从断点续传 \(id)：连续 \(checkpoint.checkpoint.contiguousSlices) 片，请求偏移 \(offsetUnits)（166 字节单元）")
-                } else {
+                checkpoint = await self.transferStore.load(deviceID: device, fileID: id)
+            }
+            if let checkpoint, !checkpoint.data.isEmpty {
+                self.recoveryReason = self.recoveryReason ?? "checkpointResume"
+                self.addLog("从断点续传 \(id)：连续 \(checkpoint.checkpoint.contiguousSlices) 片，请求偏移 \(ResumeOverlap.requestUnits(contiguousSlices: checkpoint.checkpoint.contiguousSlices))（166 字节单元）")
+            } else {
+                self.lastDisconnectError = nil
+                self.recoveryReason = nil
+                self.blePeakBytesPerSecond = 0
+                self.bleRateWeightedSum = 0
+                self.bleRateSeconds = 0
+                self.bleLatencyWeightedSum = 0
+                self.bleLatencyMaximum = 0
+                if self.transferStore.partialByteCount(deviceID: device, fileID: id) > 0 {
                     self.addLog("断点不可用（sidecar 损坏或片段不完整），从 0 重新开始并覆盖旧片段：\(id)")
                 }
             }
+
+            let expected = checkpoint?.checkpoint.expectedBytes ?? (rec.size > 0 ? Int(rec.size) : nil)
+            let durationMs = checkpoint?.checkpoint.durationMs ?? (rec.duration > 0 ? UInt32(rec.duration * 1000) : nil)
+            let store = self.transferStore
+            let pipeline = TransferReceivePipeline(
+                fileID: id,
+                expectedBytes: expected,
+                generation: generation,
+                resumingFrom: checkpoint.map { [UInt8]($0.data) },
+                decryptorFactory: self.crypto.fileKeyFactory(),
+                context: TransferReceiveContext(deviceID: device, durationMs: durationMs,
+                                               createdAt: stored?.createdAt ?? .now),
+                checkpointWriter: { update in
+                    try store.writeCheckpointSynchronously(update)
+                }
+            )
+            self.attachPipelineCallbacks(pipeline, id: id)
+            let job = PullJob(pipeline: pipeline,
+                              createdAt: stored?.createdAt ?? .now,
+                              queueIndex: stored?.queueIndex ?? 0,
+                              retryBudget: RetryBudget(consecutiveNoProgress: stored?.noProgressAttempts ?? 0))
+            self.job = job
+            self.lastPipeline = pipeline
+            self.receiveSlot.activate(pipeline)
+            self.transferActivity.begin()
+            pipeline.start()
+            let offsetUnits = checkpoint.map { ResumeOverlap.requestUnits(contiguousSlices: $0.checkpoint.contiguousSlices) } ?? 0
             self.ble.send(Command.pullFile(id, offset: offsetUnits))
-            self.monitorPull(id)
         }
     }
 
-    /// 等已经排进串行接收队列的包处理完。
-    private func drainAssemblyQueue() async {
-        await withCheckedContinuation { continuation in
-            pullQueue.async { continuation.resume() }
+    private func attachPipelineCallbacks(_ pipeline: TransferReceivePipeline, id: UInt32) {
+        pipeline.onHead = { [weak self] expected in
+            MainActor.assumeIsolated {
+                guard let self, self.job?.pipeline === pipeline else { return }
+                if let expected, expected > 0 {
+                    self.pull = PullProgress(id: id, received: self.pull?.received ?? 0, expected: expected)
+                }
+            }
+        }
+        pipeline.onProgress = { [weak self, weak pipeline] progress in
+            MainActor.assumeIsolated {
+                guard let self, let pipeline, var job = self.job, job.pipeline === pipeline else { return }
+                if progress.receivedBytes > job.lastReceivedBytes {
+                    job.lastReceivedBytes = progress.receivedBytes
+                    job.retryBudget.reset()
+                    self.job = job
+                }
+                self.pull = PullProgress(id: id, received: progress.receivedBytes,
+                                         expected: progress.expectedBytes ?? 0)
+            }
+        }
+        pipeline.onCheckpoint = { [weak self, weak pipeline] slices, writeMillis in
+            MainActor.assumeIsolated {
+                guard let self, let pipeline, self.job?.pipeline === pipeline else { return }
+                self.addLog("检查点：连续 \(slices) 片，写盘 \(String(format: "%.1f", writeMillis)) ms")
+            }
+        }
+        pipeline.onResume = { [weak self, weak pipeline] offset, contiguous in
+            MainActor.assumeIsolated {
+                guard let self, let pipeline, self.job?.pipeline === pipeline else { return }
+                self.recoveryReason = "gapResume"
+                self.addLog("停顿观察：按缺口续传（偏移 \(offset)，连续 \(contiguous) 片）")
+                self.ble.send(Command.pullFile(id, offset: offset))
+            }
+        }
+        pipeline.onLog = { [weak self] text in
+            MainActor.assumeIsolated { self?.addLog(text) }
+        }
+        pipeline.onReady = { [weak self, weak pipeline] completion in
+            MainActor.assumeIsolated {
+                guard let self, let pipeline, self.job?.pipeline === pipeline else { return }
+                self.finishPull(completion: completion, pipeline: pipeline)
+            }
+        }
+        pipeline.onPause = { [weak self, weak pipeline] reason, snapshot, recovered, metrics in
+            MainActor.assumeIsolated {
+                guard let self, let pipeline, self.job?.pipeline === pipeline else { return }
+                self.pausePull(id, reason, snapshot: snapshot, recoveredBytes: recovered, metrics: metrics)
+            }
+        }
+        pipeline.onFailure = { [weak self, weak pipeline] failure, snapshot, metrics in
+            MainActor.assumeIsolated {
+                guard let self, let pipeline, self.job?.pipeline === pipeline else { return }
+                self.failPull(id, Self.message(for: failure), failure: failure,
+                              snapshot: snapshot, metrics: metrics)
+            }
+        }
+    }
+
+    private static func message(for failure: TransferFailure) -> String? {
+        switch failure {
+        case .fileHeadMismatch(let expected, let got):
+            String(localized: "设备回的文件不是这一条（回的是 \(got)）。为避免把别的录音拼进来，这次先停下，请重试。")
+        case .fileHeadRejected(let code):
+            String(localized: "录音豆没打开这条录音（错误码 \(code)）。它可能还在录、已经被别的设备同步走或读不了，刷新列表后再试。")
+        case .keyNotReady:
+            String(localized: "这条录音的文件密钥没解开。请断开重连后再试。")
+        case .unknownLength:
+            String(localized: "设备说传完了，但这条录音的总长度不确定，暂时不能确认已经收全。录音还在录音豆里，请重试。")
+        case .coverageIncomplete(let missing):
+            String(localized: "设备说传完了，但从头开始还缺 \(missing) 片。断点已保留，可以重新下载。")
+        case .decodeFailed(let message), .saveFailed(let message), .other(let message):
+            message
+        case .endMismatch, .endWithoutFileHead:
+            nil
         }
     }
 
@@ -1436,168 +1489,78 @@ final class BeanStore {
         transferStore.saveQueue(persistedTasks)
     }
 
-    /// 检查点只写到「从 0 起连续」的部分；缺口后的片留在内存，不写进进度。
-    private func checkpointRequest(_ j: PullJob) -> CheckpointUpdate? {
-        let contiguous = j.transfer.coverage.contiguousData
-        guard contiguous.count > j.persistedBytes else { return nil }
-        let rec = recordings.first { $0.id == j.id }
-        return CheckpointUpdate(
-            deviceID: deviceIdentity,
-            fileID: j.id,
-            expectedBytes: j.transfer.expectedBytes,
-            expectedSlices: j.transfer.expectedSlices,
-            durationMs: rec.flatMap { $0.duration > 0 ? UInt32($0.duration * 1000) : nil },
-            createdAt: j.createdAt,
-            startOffset: j.persistedBytes,
-            contiguousSlices: j.transfer.coverage.contiguousCount,
-            newBytes: Data(contiguous[j.persistedBytes...])
-        )
-    }
-
-    /// 约 1 秒一次；写盘成功后才确认新的连续范围，失败时下一次从同一位置重试。
-    private func maybeCheckpoint(_ id: UInt32) {
-        guard let j = job, j.id == id, !checkpointInFlight,
-              Date.now.timeIntervalSince(lastCheckpointAt) >= 1,
-              let request = checkpointRequest(j) else { return }
-        lastCheckpointAt = .now
-        checkpointInFlight = true
-        let confirmedBytes = request.startOffset + request.newBytes.count
-        let previous = checkpointSerial
-        let store = transferStore
-        checkpointSerial = Task { [weak self] in
-            _ = await previous?.value
-            do {
-                let checkpoint = try await store.writeCheckpoint(request)
-                guard let self else { return }
-                self.checkpointInFlight = false
-                if var cur = self.job, cur.id == id, cur.persistedBytes == request.startOffset {
-                    cur.persistedBytes = confirmedBytes
-                    self.job = cur
-                }
-                self.addLog("检查点：连续 \(checkpoint.contiguousSlices) 片，写盘 \(String(format: "%.1f", checkpoint.writeMillis)) ms")
-            } catch {
-                guard let self else { return }
-                self.checkpointInFlight = false
-                self.addLog("检查点写入失败，保留断点稍后重试：\(error.localizedDescription)")
-            }
-        }
-    }
-
-    /// 收尾、断线、取消前把最后一段落盘。失败不阻断后续状态迁移。
-    @discardableResult
-    private func flushCheckpoint(_ j: PullJob) async -> Bool {
-        guard let request = checkpointRequest(j) else { return true }
-        let previous = checkpointSerial
-        let store = transferStore
-        let write = Task { () -> Bool in
-            _ = await previous?.value
-            do {
-                _ = try await store.writeCheckpoint(request)
-                return true
-            } catch {
-                return false
-            }
-        }
-        checkpointSerial = Task { _ = await write.value }
-        return await write.value
-    }
-
-    /// 正常退出：把当前连续范围同步写进检查点，并同步写队列。
+    /// 正常退出：接收管线在自己的队列上同步写完最后一个检查点，再同步写队列。
     private func flushTransfersSync() {
         guard !Self.demo else { return }
-        if let job, let request = checkpointRequest(job) {
-            _ = try? transferStore.writeCheckpointSynchronously(request)
-        }
+        job?.pipeline.flushSynchronously()
+        transferActivity.end()
         transferStore.saveQueueSynchronously(persistedTasks)
     }
 
     /// 意外断线：保留片段和连续范围，状态改为「等待设备」，不当作失败。
     private func suspendPull(_ id: UInt32) {
         guard let j = job, j.id == id else { return }
-        var paused = j
-        paused.transfer.pause(.awaitingReconnect)
-        job = nil; pull = nil
+        let pipeline = j.pipeline
+        let received = j.lastReceivedBytes
+        job = nil; pull = nil; savingTransferID = nil
         stopBeforeNextPull = true
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.flushCheckpoint(paused)
-            self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
-            self.savePersistedTasks()
-        }
-        addLog("连接断开：保留断点 \(paused.transfer.coverage.contiguousCount) 片，等待设备回来")
-    }
-
-    private func monitorPull(_ id: UInt32) {
-        Task { [weak self] in
-            while true {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self, self.job?.id == id else { return }
-                self.observePull(id)
+        receiveSlot.deactivate(pipeline)
+        lastPipeline = pipeline
+        transferActivity.end()
+        pipeline.stop(flush: true) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
+                self.savePersistedTasks()
+                self.addLog("连接断开：保留断点（本次已收 \(received) 字节），等待设备回来")
             }
         }
     }
 
-    /// 3 秒没有新数据不再当成传完：先看接收队列积压，再按缺口续传；
-    /// 连续没有进展才进入可恢复暂停。
-    private func observePull(_ id: UInt32) {
-        guard var j = job, j.id == id else { return }
-        maybeCheckpoint(id)
-        let idle = Date.now.timeIntervalSince(j.transfer.lastActivity)
-        let decision = j.transfer.observe(idleFor: idle, backlog: assemblyBacklog)
-        switch decision {
-        case .keepObserving, .drainQueue:
-            job = j
-        case .resumeFromGap(let offset):
-            job = j
-            addLog("停顿观察：\(Int(idle)) 秒没有新数据，按缺口续传（偏移 \(offset)，连续 \(j.transfer.coverage.contiguousCount) 片）")
-            ble.send(Command.pullFile(id, offset: offset))
-        case .finish:
-            job = j
-            finishPull()
-        case .pause(let reason):
-            job = j
-            pausePull(id, reason)
-        }
-    }
-
-    private func finishPull() {
-        guard var j = job, j.transfer.state == .receiving else { return }
-        guard case .ready = j.transfer.readiness else {
-            if case .unknownLength = j.transfer.readiness {
-                failPull(j.id, String(localized: "这条录音的总长度不确定，暂时不能确认已经收全。录音还在录音豆里，请重试。"),
-                         failure: .unknownLength)
-            }
-            return
-        }
+    /// 完成屏障：管线已经处理完所有已排队的包并写完最后一个检查点，这里才做封装/解码/原子提交。
+    private func finishPull(completion: TransferReceiveCompletion, pipeline: TransferReceivePipeline) {
+        guard let j = job, j.id == pipeline.fileID else { return }
         let id = j.id
-        let data = Data(j.transfer.coverage.contiguousData)
+        let data = completion.data
         guard !data.isEmpty else {
-            failPull(id, String(localized: "这条录音是空的。录音豆里这一条没有声音数据，可能刚开始就结束了。"))
+            failPull(id, String(localized: "这条录音是空的。录音豆里这一条没有声音数据，可能刚开始就结束了。"),
+                     failure: .other("empty"), snapshot: nil, metrics: completion.metrics)
             return
         }
-        j.transfer.markVerifying()
-        j.transfer.markSaving()
-        job = j
+        savingTransferID = id
         pull = nil
         stopBeforeNextPull = false
-        let marks = j.marks
+        receiveSlot.deactivate(pipeline)
+        lastPipeline = pipeline
+        pipeline.stop(flush: false)
+        let marks = completion.marks
         let started = j.started
         let expectedDuration = recordings.first { $0.id == id }?.duration
-        addLog("收齐：连续 \(j.transfer.coverage.contiguousCount) 片，\(data.count) / \(j.transfer.expectedBytes ?? 0) 字节，结束通知已核对")
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
-            // 保存前先把最后一段落盘：保存失败时还能从断点重试。
-            _ = await self.flushCheckpoint(j)
-            let ok = await self.storeAudioAsync(id: id, data: data, sliceMarks: marks,
-                                                expectedDuration: expectedDuration)
+            let (ok, decodeMillis) = await self.storeAudioAsync(id: id, data: data, sliceMarks: marks,
+                                                                 expectedDuration: expectedDuration)
             guard self.job?.id == id else { return }
+            let diagnostics = self.makeDiagnostics(
+                id: id,
+                metrics: completion.metrics,
+                decodeMillis: decodeMillis,
+                totalMillis: Date.now.timeIntervalSince(started) * 1000,
+                outcome: ok ? "completed" : "saveFailed"
+            )
+            self.addLog(diagnostics.logLine())
             self.job = nil
+            self.savingTransferID = nil
+            self.transferActivity.end()
             if ok {
                 self.recordSuccessfulTiming("transfer.ble", started: started)
+                self.lastDisconnectError = nil
+                self.recoveryReason = nil
             } else {
                 self.upsertRecord(id, state: .retryPaused, reason: "saveFailed")
             }
             self.savePersistedTasks()
+            self.pumpProcessingIfIdle()
             guard !self.queue.isEmpty else { return }
             // 还有下一条要下：让设备歇一秒半再要，不然它容易只回文件头
             try? await Task.sleep(for: .seconds(1.5))
@@ -1606,9 +1569,14 @@ final class BeanStore {
     }
 
     /// 可恢复暂停：保留片段，不保存、不标完成，也不自动回连重启。
-    private func pausePull(_ id: UInt32, _ reason: TransferPauseReason) {
-        guard var j = job, j.id == id else { return }
-        j.transfer.pause(reason)
+    private func pausePull(
+        _ id: UInt32,
+        _ reason: TransferPauseReason,
+        snapshot: TransferProgress? = nil,
+        recoveredBytes: Int = 0,
+        metrics: TransferReceiveMetrics? = nil
+    ) {
+        guard let j = job, j.id == id else { return }
         var budget = j.retryBudget
         let exhausted: Bool
         switch reason {
@@ -1620,9 +1588,17 @@ final class BeanStore {
         case .stalled, .missingSlices:
             exhausted = budget.record(progressed: false)
         }
-        let snapshot = j
-        job = nil; pull = nil
+        let progress = snapshot ?? TransferProgress(fileID: id, receivedBytes: j.lastReceivedBytes,
+                                                   expectedBytes: nil, contiguousSlices: 0,
+                                                   packetCount: 0, duplicateSlices: 0,
+                                                   conflictSlices: 0, rejectedSlices: 0)
+        let pipeline = j.pipeline
+        job = nil; pull = nil; savingTransferID = nil
         stopBeforeNextPull = true
+        receiveSlot.deactivate(pipeline)
+        lastPipeline = pipeline
+        transferActivity.end()
+        pipeline.stop(flush: true)
         ble.send(Command.stopTransfer())
 
         let detail: String
@@ -1649,15 +1625,15 @@ final class BeanStore {
             state = .pausedByUser; reasonCode = "userPaused"
         }
 
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.flushCheckpoint(snapshot)
-            self.upsertRecord(id, state: state, reason: reasonCode,
-                              noProgress: budget.consecutiveNoProgress)
-            self.savePersistedTasks()
-        }
+        upsertRecord(id, state: state, reason: reasonCode, noProgress: budget.consecutiveNoProgress)
+        savePersistedTasks()
+        addLog(makeDiagnostics(id: id, metrics: metrics ?? TransferReceiveMetrics(),
+                               decodeMillis: 0, totalMillis: Date.now.timeIntervalSince(j.started) * 1000,
+                               outcome: "paused/\(reasonCode)").logLine())
+        addLog("暂停时已保留 \(recoveredBytes) 字节断点，连续 \(progress.contiguousSlices) 片")
         if case .userPaused = reason {
-            addLog("用户暂停下载 \(id)：保留断点 \(snapshot.transfer.coverage.contiguousCount) 片")
+            addLog("用户暂停下载 \(id)：保留断点 \(progress.contiguousSlices) 片")
+            pumpProcessingIfIdle()
             return
         }
         let rec = recordings.first { $0.id == id }
@@ -1667,41 +1643,44 @@ final class BeanStore {
                                       isMaterial: rec?.isMaterial ?? false))
         problem = Problem(title: String(localized: "这条录音没下载下来"), detail: detail, action: .download(id))
         addLog("下载暂停（可恢复）：\(detail)")
+        pumpProcessingIfIdle()
     }
 
     /// 主动取消：保留设备上的录音和片段，不自动回连重启。
     private func cancelPull(_ id: UInt32) {
-        guard var j = job, j.id == id else { return }
-        j.transfer.cancel()
-        let snapshot = j
-        job = nil; pull = nil
+        guard let j = job, j.id == id else { return }
+        let pipeline = j.pipeline
+        job = nil; pull = nil; savingTransferID = nil
         stopBeforeNextPull = false
+        receiveSlot.deactivate(pipeline)
+        lastPipeline = pipeline
+        transferActivity.end()
+        pipeline.stop(flush: true)
         ble.send(Command.stopTransfer())
         upsertRecord(id, state: .cancelled, reason: "cancelled")
         savePersistedTasks()
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.flushCheckpoint(snapshot)
-        }
         addLog("已取消下载 \(id)")
+        pumpProcessingIfIdle()
         startNextPull()
     }
 
     /// 异步落盘版：OggOpus 封装与 Opus 解码在后台串行执行，先写候选文件，
     /// 全部成功后再原子替换正式文件；失败不碰已有的有效录音，也不触发转写。
-    @discardableResult
+    /// 返回是否成功，以及封装+解码+提交的实际耗时（毫秒）。
     func storeAudioAsync(
         id: UInt32,
         data: Data,
         sliceMarks: Set<UInt32>,
         processNow: Bool = true,
         expectedDuration: TimeInterval? = nil
-    ) async -> Bool {
+    ) async -> (ok: Bool, decodeMillis: Double) {
         var marks = sliceMarks.map { Double($0) * 0.02 }
         if let k = pendingMarks.firstIndex(where: { m in
             m.file == id || (recordings.first(where: { $0.id == id })?.date.map { abs($0.timeIntervalSince(m.start)) < 15 } ?? false)
         }) { marks += pendingMarks.remove(at: k).marks }
         let ogg = oggURL(id), wav = wavURL(id)
+        let clock = ContinuousClock()
+        let started = clock.now
         let result = await Task.detached(priority: .userInitiated) { () -> Result<Double, NSError> in
             do {
                 return .success(try Self.prepareAndCommitAudio(id: id, data: data, ogg: ogg, wav: wav,
@@ -1710,6 +1689,7 @@ final class BeanStore {
                 return .failure(error as NSError)
             }
         }.value
+        let decodeMillis = Self.millis(since: started, to: clock.now)
         switch result {
         case .success(let seconds):
             if let i = recordings.firstIndex(where: { $0.id == id }) {
@@ -1726,11 +1706,11 @@ final class BeanStore {
                 savePersistedTasks()
             }
             if processNow, settings.autoProcess { process(id) }
-            return true
+            return (true, decodeMillis)
         case .failure(let error):
             addLog("保存失败，保留原有录音 \(id)：\(error.localizedDescription)")
             problem = Problem(title: String(localized: "录音没能存到这台 Mac"), detail: String(localized: "\(error.localizedDescription)\n原有的录音没有被删掉。录音还在录音豆里，腾出空间后可以重新下载。"), action: .download(id))
-            return false
+            return (false, decodeMillis)
         }
     }
 
@@ -1806,13 +1786,26 @@ final class BeanStore {
         var errorDescription: String? { message }
     }
 
-    private func failPull(_ id: UInt32, _ message: String?, failure: TransferFailure? = nil) {
-        guard var j = job, j.id == id else { return }
+    private func failPull(
+        _ id: UInt32,
+        _ message: String?,
+        failure: TransferFailure? = nil,
+        snapshot: TransferProgress? = nil,
+        metrics: TransferReceiveMetrics? = nil
+    ) {
+        guard let j = job, j.id == id else { return }
         let value = failure ?? .other(message ?? "")
-        j.transfer.fail(value)
-        let snapshot = j
-        job = nil; pull = nil
+        let progress = snapshot ?? TransferProgress(fileID: id, receivedBytes: j.lastReceivedBytes,
+                                                   expectedBytes: nil, contiguousSlices: 0,
+                                                   packetCount: 0, duplicateSlices: 0,
+                                                   conflictSlices: 0, rejectedSlices: 0)
+        let pipeline = j.pipeline
+        job = nil; pull = nil; savingTransferID = nil
         stopBeforeNextPull = true
+        receiveSlot.deactivate(pipeline)
+        lastPipeline = pipeline
+        transferActivity.end()
+        pipeline.stop(flush: true)
         ble.send(Command.stopTransfer())
 
         let state: TransferTaskState
@@ -1830,12 +1823,12 @@ final class BeanStore {
         case .coverageIncomplete, .endMismatch, .endWithoutFileHead, .decodeFailed, .saveFailed, .other:
             state = .queued; reasonCode = "failed"
         }
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.flushCheckpoint(snapshot)
-            self.upsertRecord(id, state: state, reason: reasonCode)
-            self.savePersistedTasks()
-        }
+        upsertRecord(id, state: state, reason: reasonCode)
+        savePersistedTasks()
+        addLog(makeDiagnostics(id: id, metrics: metrics ?? TransferReceiveMetrics(),
+                               decodeMillis: 0, totalMillis: Date.now.timeIntervalSince(j.started) * 1000,
+                               outcome: "failed/\(reasonCode)").logLine())
+        addLog("下载失败：连续 \(progress.contiguousSlices) 片，已保留断点")
 
         if let message {
             let rec = recordings.first { $0.id == id }
@@ -1845,7 +1838,55 @@ final class BeanStore {
                                           isMaterial: rec?.isMaterial ?? false))
             problem = Problem(title: String(localized: "这条录音没下载下来"), detail: message, action: .device)
         }
+        pumpProcessingIfIdle()
         startNextPull()
+    }
+
+    /// 下载/保存是否占着传输通道。转写排队等它结束，避免和接收抢 CPU/磁盘。
+    var hasActiveTransfer: Bool { job != nil || (link == .ready && !queue.isEmpty) }
+
+    nonisolated static func millis(since start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
+        let duration = start.duration(to: end)
+        return Double(duration.components.seconds) * 1000
+            + Double(duration.components.attoseconds) / 1_000_000_000_000_000
+    }
+
+    private func makeDiagnostics(
+        id: UInt32,
+        metrics: TransferReceiveMetrics,
+        decodeMillis: Double,
+        totalMillis: Double,
+        outcome: String
+    ) -> TransferDiagnostics {
+        let uniqueRate = metrics.receiveMillis > 0
+            ? Double(metrics.uniqueAudioBytes) / (metrics.receiveMillis / 1000)
+            : 0
+        return TransferDiagnostics(
+            build: Self.buildLabel,
+            sessionID: Self.sessionID,
+            deviceIDHash: deviceIdentity,
+            fileID: id,
+            expectedBytes: metrics.expectedBytes,
+            uniqueAudioBytes: metrics.uniqueAudioBytes,
+            duplicateSlices: metrics.duplicateSlices,
+            missingSlices: metrics.missingSlices,
+            conflictSlices: metrics.conflictSlices,
+            rejectedSlices: metrics.rejectedSlices,
+            firstPacketWaitMillis: metrics.firstPacketWaitMillis,
+            notificationBytesPerSecondPeak: blePeakBytesPerSecond,
+            notificationBytesPerSecondAverage: bleRateSeconds > 0 ? bleRateWeightedSum / bleRateSeconds : 0,
+            uniqueAudioBytesPerSecond: uniqueRate,
+            queueLatencyAverageMillis: bleRateSeconds > 0 ? bleLatencyWeightedSum / bleRateSeconds : 0,
+            queueLatencyMaximumMillis: bleLatencyMaximum,
+            decryptMillis: metrics.decryptMillis,
+            checkpointWriteMillis: metrics.checkpointWriteMillis,
+            containerDecodeMillis: decodeMillis,
+            totalDownloadMillis: totalMillis,
+            disconnectErrorDomain: lastDisconnectError?.domain,
+            disconnectErrorCode: lastDisconnectError?.code,
+            recoveryReason: recoveryReason,
+            outcome: outcome
+        )
     }
 
     // MARK: 本地库
@@ -2249,7 +2290,7 @@ final class BeanStore {
     }()
 
     func addLog(_ line: String) {
-        let stamped = "\(Date.now.formatted(date: .omitted, time: .standard))  \(line)"
+        let stamped = "\(Date.now.formatted(date: .numeric, time: .standard))  \(line)"
         if let logFile {
             var entry = Data((stamped + "\n").utf8)
             if entry.count > Self.logByteLimit { entry = Data("豆仓日志单行超过大小上限\n".utf8) }

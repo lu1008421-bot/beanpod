@@ -113,6 +113,15 @@ public struct SliceCoverage: Equatable, Sendable {
 
     public init() {}
 
+    /// 已知总长时预留连续缓冲区，避免 124 MB 量级逐片扩容反复搬移。
+    /// 上限 512 MB：未知长度或异常大头不会在这里一次占满内存。
+    public mutating func reserve(expectedBytes: Int) {
+        guard expectedBytes > 0, expectedBytes <= 512 * 1024 * 1024 else { return }
+        if contiguousBytes.capacity < expectedBytes {
+            contiguousBytes.reserveCapacity(expectedBytes)
+        }
+    }
+
     /// 连续覆盖的音频字节数，也就是可信进度。
     public var bytes: Int { contiguousBytes.count }
     public var contiguousData: [UInt8] { contiguousBytes }
@@ -273,6 +282,7 @@ public struct FileTransfer: Equatable, Sendable {
         if let expectedBytes, expectedBytes > 0 {
             self.expectedBytes = expectedBytes
             self.expectedSlices = Self.slices(forBytes: expectedBytes)
+            coverage.reserve(expectedBytes: expectedBytes)
         }
         if let persisted, !persisted.isEmpty, coverage.seedContiguous(persisted) {
             resumedFromCheckpoint = true
@@ -322,6 +332,7 @@ public struct FileTransfer: Equatable, Sendable {
         if let bytes = head.audioBytes, bytes > 0 {
             expectedBytes = bytes
             expectedSlices = Self.slices(forBytes: bytes)
+            coverage.reserve(expectedBytes: bytes)
         }
         state = .receiving
         lastActivity = now
