@@ -220,4 +220,139 @@ struct WiFiTransportTests {
         #expect(!connection.beginReconnect())
         #expect(connection.reconnectsUsed == WiFiConnection.maximumReconnects)
     }
+
+    @Test("前一条文件耗尽重连预算后，下一条文件仍有完整预算并续传")
+    func reconnectBudgetIsPerFile() async throws {
+        // 文件 A：初连 + 两次重连，三条连接都立刻断开。
+        let a1 = FakeSocket([.closed("热点断开")])
+        let a2 = FakeSocket([.closed("热点断开")])
+        let a3 = FakeSocket([.closed("热点断开")])
+        // 文件 B：初连、第一次重连各收两片后断开，第二次重连收完剩余片段。
+        let b1 = FakeSocket([.binary(Data([1])), .closed("Wi-Fi 抖动")])
+        let b2 = FakeSocket([.binary(Data([2])), .closed("Wi-Fi 抖动")])
+        let b3 = FakeSocket([.text("ok")])
+        let factory = FakeFactory([a1, a2, a3, b1, b2, b3])
+        let connection = WiFiConnection(factory: factory, host: "10.0.0.1", port: 9_000,
+                                        tls: true, timeout: 1)
+
+        // ---- 文件 A：把这一条文件的两条重连额度用光 ----
+        let fileA = WiFiFileSession(connection: connection)
+        let aInitial = await connection.connect(maxAttempts: 1)
+        #expect(aInitial.connected)
+        for number in 1...2 {
+            if case .closed = await connection.next() {} else { Issue.record("文件 A 应读到断线") }
+            let outcome = await fileA.reconnectAfterDrop(persist: { true })
+            #expect(outcome == .reconnected(number: number))
+            let report = await connection.connect(maxAttempts: 1)
+            #expect(report.connected)
+        }
+        if case .closed = await connection.next() {} else { Issue.record("文件 A 应读到断线") }
+        let exhausted = await fileA.reconnectAfterDrop(persist: { true })
+        #expect(exhausted == .budgetExhausted)
+        #expect(!connection.isConnected)
+        #expect(factory.createdCount == 3)
+
+        // ---- 文件 B：同一个连接对象，预算必须从 0 重新开始 ----
+        let fileB = WiFiFileSession(connection: connection)
+        #expect(connection.reconnectsUsed == 0)
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wifi-per-file-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TransferStore(root: root)
+        let device = "dev"
+        let fileID: UInt32 = 43
+        let totalSlices: UInt32 = 20
+        let persisted: UInt32 = 10
+        let expectedBytes = Int(totalSlices) * Slice.dataSize
+        let audio = (0..<Int(persisted)).flatMap { sequence in
+            [UInt8](repeating: UInt8(sequence), count: Slice.dataSize)
+        }
+        _ = try await store.writeCheckpoint(CheckpointUpdate(
+            deviceID: device, fileID: fileID,
+            expectedBytes: expectedBytes, expectedSlices: totalSlices,
+            durationMs: 400, createdAt: .now,
+            startOffset: 0, contiguousSlices: persisted, newBytes: Data(audio)
+        ))
+        let stored = try #require(await store.load(deviceID: device, fileID: fileID))
+        var transfer = FileTransfer(fileID: fileID, expectedBytes: expectedBytes,
+                                    generation: generation,
+                                    resumingFrom: [UInt8](stored.data))
+        transfer.beginAttempt(transfer.generation)
+        _ = transfer.acceptHead(FileHead(packet: headPacket(fileID: fileID, sizeUnits: totalSlices * 166))!,
+                                statusCode: 0, keyAvailable: true, generation: transfer.generation)
+        #expect(transfer.coverage.contiguousCount == persisted)
+
+        /// 断线时把新增连续片段真正写进检查点，模拟生产路径的 `state.persist`。
+        func persist(from slices: Int) async -> Bool {
+            let contiguous = transfer.coverage.contiguousData
+            let offset = slices * Slice.dataSize
+            guard contiguous.count > offset else { return true }
+            let update = CheckpointUpdate(
+                deviceID: device, fileID: fileID,
+                expectedBytes: expectedBytes, expectedSlices: totalSlices,
+                durationMs: 400, createdAt: .now,
+                startOffset: offset, contiguousSlices: transfer.coverage.contiguousCount,
+                newBytes: Data(contiguous[offset...])
+            )
+            return (try? await store.writeCheckpoint(update)) != nil
+        }
+
+        let bInitial = await connection.connect(maxAttempts: 1)
+        #expect(bInitial.connected)
+        connection.request(fileID: fileID, contiguousSlices: transfer.coverage.contiguousCount)
+        #expect(b1.sentTexts.last == Command.wifiPullText(fileID, offset: UInt32(7 * 166)))
+        for sequence in persisted..<(persisted + 2) {
+            for slice in Slice.parse(slicePacket(sequence: sequence, fill: UInt8(sequence))) {
+                #expect(transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.data,
+                                             generation: transfer.generation) == .accepted(sequence: sequence))
+            }
+        }
+        _ = await connection.next()
+        if case .closed = await connection.next() {} else { Issue.record("文件 B 第一次断线") }
+        #expect(transfer.coverage.contiguousCount == 12)
+
+        let firstReconnect = await fileB.reconnectAfterDrop(persist: { await persist(from: 10) })
+        #expect(firstReconnect == .reconnected(number: 1))
+        #expect((await connection.connect(maxAttempts: 1)).connected)
+        connection.request(fileID: fileID, contiguousSlices: transfer.coverage.contiguousCount)
+        #expect(b2.sentTexts.last == Command.wifiPullText(fileID, offset: UInt32(9 * 166)))
+
+        for sequence in UInt32(12)..<UInt32(14) {
+            for slice in Slice.parse(slicePacket(sequence: sequence, fill: UInt8(sequence))) {
+                #expect(transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.data,
+                                             generation: transfer.generation) == .accepted(sequence: sequence))
+            }
+        }
+        _ = await connection.next()
+        if case .closed = await connection.next() {} else { Issue.record("文件 B 第二次断线") }
+        #expect(transfer.coverage.contiguousCount == 14)
+
+        let secondReconnect = await fileB.reconnectAfterDrop(persist: { await persist(from: 12) })
+        #expect(secondReconnect == .reconnected(number: 2))
+        #expect((await connection.connect(maxAttempts: 1)).connected)
+        connection.request(fileID: fileID, contiguousSlices: transfer.coverage.contiguousCount)
+        #expect(b3.sentTexts.last == Command.wifiPullText(fileID, offset: UInt32(11 * 166)))
+
+        // 设备按重叠偏移重发第 9 片起的内容：9–13 为 duplicate，14–19 推进到收齐。
+        for sequence in 9..<totalSlices {
+            for slice in Slice.parse(slicePacket(sequence: sequence, fill: UInt8(sequence))) {
+                let acceptance = transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.data,
+                                                      generation: transfer.generation)
+                if sequence < 14 {
+                    #expect(acceptance == .duplicate(sequence: sequence))
+                } else {
+                    #expect(acceptance == .accepted(sequence: sequence))
+                }
+            }
+        }
+        #expect(transfer.acceptEnd(fileID: fileID, durationMs: 400,
+                                   generation: transfer.generation) == .matched)
+        #expect(transfer.readiness == .ready(slices: totalSlices))
+        #expect(Array(transfer.coverage.contiguousData.prefix(audio.count)) == audio)
+        #expect(connection.reconnectsUsed == 2)
+        #expect(factory.createdCount == 6)
+        connection.close()
+    }
 }

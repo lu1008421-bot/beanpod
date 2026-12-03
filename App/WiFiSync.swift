@@ -317,6 +317,8 @@ extension BeanStore {
 
         for (n, id) in ids.enumerated() {
             if wifiCancelRequested { cancelled = true; break }
+            // 每条文件一份独立的重连预算；上一条文件用尽两次后，这一条仍可再重连两次。
+            let file = WiFiFileSession(connection: connection)
             wifi?.phase = .transferring
             wifi?.index = n + 1
             wifi?.waiting = Array(ids[(n + 1)...])
@@ -357,7 +359,6 @@ extension BeanStore {
             let expectedGuess = state.transfer.expectedBytes ?? remote.expectedBytes ?? 0
             pull = PullProgress(id: id, received: state.transfer.progressBytes, expected: expectedGuess)
             var lastShown = Date.distantPast
-            var attemptsStarted = 0
             var done = false
             var skip = false
             var lastFailure: String?
@@ -366,11 +367,10 @@ extension BeanStore {
                 if wifiCancelRequested { cancelled = true; break }
                 // 断线后 WiFiConnection 已经丢掉旧 socket；这里必须重新建链，不能复用已关闭的连接。
                 if !connection.isConnected {
-                    if let err = await connect(reconnecting: attemptsStarted > 0) {
+                    if let err = await connect(reconnecting: file.reconnectsUsed > 0) {
                         lastFailure = String(localized: "重连不上录音豆（\(err)）")
                         break
                     }
-                    attemptsStarted += 1
                 }
                 guard let s = connection.socket else { lastFailure = String(localized: "连接断了"); break }
                 var headSeen = false
@@ -503,17 +503,21 @@ extension BeanStore {
                     }
                 }
                 if done || skip || cancelled { break attempt }
-                // 断线：socket 已被 WiFiConnection 关掉并丢弃。先落检查点，再决定还要不要重连。
-                guard connection.beginReconnect() else {
-                    lastFailure = String(localized: "连接反复中断")
-                    break
-                }
-                recovery = "wifiReconnect"
-                note("\(id)：连接断了（\(cut ?? "未知")），已收 \(state.transfer.progressBytes) 字节，准备第 \(connection.reconnectsUsed) 次重连")
-                if !(await state.persist(store: transferStore, deviceID: device,
-                                         durationMs: remote.durationMs, createdAt: t0)) {
+                // 断线：socket 已被 WiFiConnection 关掉并丢弃。先落检查点（最后 ≤1 秒的数据），
+                // 再判断本文件的重连预算；即使预算刚好耗尽，最近的进展也已经在磁盘上。
+                switch await file.reconnectAfterDrop(persist: {
+                    await state.persist(store: transferStore, deviceID: device,
+                                        durationMs: remote.durationMs, createdAt: t0)
+                }) {
+                case .checkpointFailed:
                     lastFailure = String(localized: "检查点写入失败")
-                    break
+                    break attempt
+                case .budgetExhausted:
+                    lastFailure = String(localized: "连接反复中断")
+                    break attempt
+                case .reconnected(let number):
+                    recovery = "wifiReconnect"
+                    note("\(id)：连接断了（\(cut ?? "未知")），已收 \(state.transfer.progressBytes) 字节，准备第 \(number) 次重连")
                 }
             }
 

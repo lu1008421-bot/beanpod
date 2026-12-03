@@ -60,6 +60,7 @@ public struct WiFiConnectReport: Sendable, Equatable {
 /// 循环会连续几次瞬间「重连」然后报「连接反复中断」，实际一次连接都没发生。
 public final class WiFiConnection: @unchecked Sendable {
     /// 一个文件里最多再重连两次（即最多三条连接）。
+    /// 预算按文件计：每开始一条新文件都要调用 `beginFile()`，不要把上一条文件的次数带过来。
     public static let maximumReconnects = 2
 
     private let factory: any WiFiSocketFactory
@@ -148,6 +149,11 @@ public final class WiFiConnection: @unchecked Sendable {
         socket?.close()
     }
 
+    /// 开始下一条文件：清零重连预算。重连预算是每条文件各一份，不能跨文件累计。
+    public func beginFile() {
+        lock.withLock { reconnects = 0 }
+    }
+
     /// 断线后记账：预算内返回 true，并由调用方在下一轮 `connect()` 里真的新建连接。
     public func beginReconnect() -> Bool {
         lock.withLock {
@@ -155,6 +161,37 @@ public final class WiFiConnection: @unchecked Sendable {
             reconnects += 1
             return true
         }
+    }
+}
+
+/// 一条文件的 Wi‑Fi 连接会话：把“本文件的重连预算”与建链动作绑在一起。
+///
+/// 生产路径在文件循环里为每条文件新建一份；测试也用同一个类型连续跑两条文件，
+/// 证明上一条文件耗尽预算后，下一条文件仍有完整的两条重连额度。
+public final class WiFiFileSession: @unchecked Sendable {
+    public enum ReconnectOutcome: Sendable, Equatable {
+        /// 预算内，调用方随后 `connect()` 新建连接；number 是本次文件里的第几次。
+        case reconnected(number: Int)
+        case budgetExhausted
+        case checkpointFailed
+    }
+
+    public let connection: WiFiConnection
+
+    public init(connection: WiFiConnection) {
+        self.connection = connection
+        connection.beginFile()
+    }
+
+    public var reconnectsUsed: Int { connection.reconnectsUsed }
+
+    /// 断线后：先落检查点（保证最后 ≤1 秒的数据已经接近落盘），再判断本文件的重连预算。
+    /// 预算耗尽时检查点也已经写过了，下次从最近的连续断点继续。
+    @discardableResult
+    public func reconnectAfterDrop(persist: () async -> Bool) async -> ReconnectOutcome {
+        guard await persist() else { return .checkpointFailed }
+        guard connection.beginReconnect() else { return .budgetExhausted }
+        return .reconnected(number: connection.reconnectsUsed)
     }
 }
 

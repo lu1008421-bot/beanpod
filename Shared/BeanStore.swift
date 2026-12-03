@@ -1554,7 +1554,9 @@ final class BeanStore {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // 断线后极快回连可能已经为同一 id 建了新管线；旧回调只能改自己的记录。
-                if let pipeline, let current = self.job?.pipeline, current !== pipeline { return }
+                // 只拦“同一 id 已换管线”，job 已换成另一条文件时仍要更新这条旧记录。
+                if let pipeline, let current = self.job,
+                   current.id == id, current.pipeline !== pipeline { return }
                 self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
                 self.savePersistedTasks()
                 self.addLog("连接断开：保留断点（本次已收 \(received) 字节），等待设备回来")
