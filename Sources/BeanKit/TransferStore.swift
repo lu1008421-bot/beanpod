@@ -89,7 +89,8 @@ public struct TransferCheckpoint: Codable, Equatable, Sendable {
     public var contiguousSlices: UInt32
     /// 与 contiguousSlices × 160 一致；加载时会核对，不一致就回退或拒绝。
     public var contiguousBytes: Int
-    /// 本次检查点实际写盘耗时（毫秒），用于观察 1 秒间隔是否合适。
+    /// 本次检查点的耗时（毫秒），用于观察 1 秒间隔是否合适：包含片段追加与 fsync，
+    /// 不含随后这次 sidecar 自身的原子替换（它要把这个值写进文件，无法自我计时）。
     public var writeMillis: Double
     /// 每次成功提交加一，用来判断 current/prev 的先后。
     public var generation: UInt64
@@ -346,7 +347,8 @@ public final class TransferStore: @unchecked Sendable {
             generation: (previousCheckpoint?.generation ?? 0) &+ 1
         )
         var finalized = checkpoint
-        // 从进入本函数到 sidecar 落盘的总耗时：包含片段追加、fsync 和元数据替换。
+        // 计时到写 sidecar 之前：包含片段追加与 fsync（本次最常见的开销），
+        // 不含紧随其后的 sidecar 原子替换/目录 fsync；这几步的耗时只能在下一次提交里观察。
         finalized.writeMillis = Date.now.timeIntervalSince(started) * 1000
         let data = try Self.encoder.encode(finalized)
         try writeAtomically(data, to: current, keepingPrevious: true, previousOverride: previous)

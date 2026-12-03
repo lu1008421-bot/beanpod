@@ -79,3 +79,61 @@ public enum TransferRestorePolicy {
         return TransferRestorePlan(records: updated, resumeOrder: order)
     }
 }
+
+// MARK: - 断线时保留正在保存的录音
+
+/// 断线时设备列表会被清空，只能从内存录音列表里移除「还没下载、也不在保存」的条目。
+/// 正在保存的那条 `downloaded` 还是 false，但文件已经收齐、落盘不依赖蓝牙；
+/// 提前移除会让保存成功后找不到记录，library.json 里也就没有它。
+public enum RecordingRetention {
+    public static func shouldRemoveOnDisconnect(downloaded: Bool, id: UInt32, savingID: UInt32?) -> Bool {
+        !downloaded && id != savingID
+    }
+}
+
+// MARK: - 停顿/失败后的去向
+
+public enum TransferRetryAction: Equatable, Sendable {
+    /// 放回队尾，用同一个任务（不新建）再试；只有预算内才会走到这里。
+    case requeue(state: TransferTaskState, reason: String)
+    /// 停在可恢复暂停，等用户重试。
+    case pause(state: TransferTaskState, reason: String)
+}
+
+/// 重试预算只统计「连续没有新有效片」的次数。自动重排只用于重新握手/补片可能好转的原因；
+/// 解码、保存、内容不一致和源文件变化都停下来交给用户，不写 `.queued` 假装还会自己继续。
+public enum TransferRetryPolicy {
+    public static func afterStall(budget: inout RetryBudget, reason: String) -> TransferRetryAction {
+        if budget.record(progressed: false) {
+            return .pause(state: .retryPaused, reason: reason)
+        }
+        return .requeue(state: .queued, reason: reason)
+    }
+
+    public static func afterFailure(_ failure: TransferFailure, budget: inout RetryBudget) -> TransferRetryAction {
+        switch failure {
+        case .keyNotReady:
+            return retryAfterHandshake(budget: &budget, reason: "keyNotReady")
+        case .coverageIncomplete:
+            return retryAfterHandshake(budget: &budget, reason: "coverageIncomplete")
+        case .fileHeadMismatch:
+            return .pause(state: .sourceChanged, reason: "fileHeadMismatch")
+        case .fileHeadRejected(let code):
+            return .pause(state: code == 1 ? .sourceMissing : .retryPaused,
+                          reason: "fileHeadRejected:\(code)")
+        case .endMismatch, .endWithoutFileHead:
+            return .pause(state: .retryPaused, reason: "endMismatch")
+        case .unknownLength:
+            return .pause(state: .retryPaused, reason: "unknownLength")
+        case .decodeFailed, .saveFailed, .other:
+            return .pause(state: .retryPaused, reason: "failed")
+        }
+    }
+
+    private static func retryAfterHandshake(budget: inout RetryBudget, reason: String) -> TransferRetryAction {
+        if budget.record(progressed: false) {
+            return .pause(state: .retryPaused, reason: reason)
+        }
+        return .requeue(state: .queued, reason: reason)
+    }
+}

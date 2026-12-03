@@ -704,7 +704,11 @@ final class BeanStore {
             // Wi‑Fi 快传是自己主动断开蓝牙的：还没下载的那几条正要传，不能从列表里清掉
             if wifi != nil { return }
             for i in recordings.indices { recordings[i].onDevice = false }
-            recordings.removeAll { !$0.downloaded }
+            // 正在保存的那条 downloaded 还是 false，但文件已经收齐；移除它会让保存成功后找不到记录。
+            let saving = savingTransferID
+            recordings.removeAll {
+                RecordingRetention.shouldRemoveOnDisconnect(downloaded: $0.downloaded, id: $0.id, savingID: saving)
+            }
             return
         }
         if let name = ble.connectedName, !name.isEmpty { deviceName = name }
@@ -1546,9 +1550,11 @@ final class BeanStore {
         receiveSlot.deactivate(pipeline)
         lastPipeline = pipeline
         transferActivity.end()
-        pipeline.stop(flush: true) { [weak self] in
+        pipeline.stop(flush: true) { [weak self, weak pipeline] in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                // 断线后极快回连可能已经为同一 id 建了新管线；旧回调只能改自己的记录。
+                if let pipeline, let current = self.job?.pipeline, current !== pipeline { return }
                 self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
                 self.savePersistedTasks()
                 self.addLog("连接断开：保留断点（本次已收 \(received) 字节），等待设备回来")
@@ -1558,7 +1564,7 @@ final class BeanStore {
 
     /// 完成屏障：管线已经处理完所有已排队的包并写完最后一个检查点，这里才做封装/解码/原子提交。
     private func finishPull(completion: TransferReceiveCompletion, pipeline: TransferReceivePipeline) {
-        guard let j = job, j.id == pipeline.fileID else { return }
+        guard let j = job, j.id == pipeline.fileID, j.pipeline === pipeline else { return }
         let id = j.id
         let data = completion.data
         guard !data.isEmpty else {
@@ -1579,7 +1585,8 @@ final class BeanStore {
             guard let self else { return }
             let (ok, decodeMillis) = await self.storeAudioAsync(id: id, data: data, sliceMarks: marks,
                                                                  expectedDuration: expectedDuration)
-            guard self.job?.id == id else { return }
+            // 保存期间用户取消又重下同一 fileID：旧回调不能清掉新任务的 job/活动断言。
+            guard let current = self.job, current.id == id, current.pipeline === pipeline else { return }
             let diagnostics = self.makeDiagnostics(
                 id: id,
                 metrics: completion.metrics,
@@ -1591,6 +1598,8 @@ final class BeanStore {
             self.job = nil
             self.savingTransferID = nil
             self.transferActivity.end()
+            // 这条管线已经收齐并写完检查点，不再需要屏障；留着它会常驻一整条录音的连续缓冲。
+            if self.lastPipeline === pipeline { self.lastPipeline = nil }
             if ok {
                 self.recordSuccessfulTiming("transfer.ble", started: started)
                 self.lastDisconnectError = nil
@@ -1607,6 +1616,14 @@ final class BeanStore {
         }
     }
 
+    /// 有界重排：把同一条任务放回队尾再试。不新建任务，也不越过用户的暂停/取消。
+    private func requeueForRetry(_ id: UInt32) {
+        if !queue.contains(id) { queue.append(id) }
+        let index = (persistedTasks.map(\.queueIndex).max() ?? 0) + 1
+        upsertRecord(id, state: .queued, reason: "retry", queueIndex: index)
+        savePersistedTasks()
+    }
+
     /// 可恢复暂停：保留片段，不保存、不标完成，也不自动回连重启。
     private func pausePull(
         _ id: UInt32,
@@ -1617,16 +1634,20 @@ final class BeanStore {
     ) {
         guard let j = job, j.id == id else { return }
         var budget = j.retryBudget
-        let exhausted: Bool
+        // 停顿/缺片：预算内真的放回队尾再试；预算用尽或别的原因才停下。
+        var retry: TransferRetryAction?
         switch reason {
         case .contentMismatch, .checkpointUnreadable:
             _ = budget.record(progressed: false)
-            exhausted = true
         case .awaitingReconnect, .userPaused:
-            exhausted = false
-        case .stalled, .missingSlices:
-            exhausted = budget.record(progressed: false)
+            break
+        case .stalled:
+            retry = TransferRetryPolicy.afterStall(budget: &budget, reason: "stalled")
+        case .missingSlices:
+            retry = TransferRetryPolicy.afterStall(budget: &budget, reason: "missingSlices")
         }
+        var requeue = false
+        if case .some(.requeue) = retry { requeue = true }
         let progress = snapshot ?? TransferProgress(fileID: id, receivedBytes: j.lastReceivedBytes,
                                                    expectedBytes: nil, contiguousSlices: 0,
                                                    packetCount: 0, duplicateSlices: 0,
@@ -1649,10 +1670,10 @@ final class BeanStore {
             state = .waitingForDevice; reasonCode = "disconnected"
         case .stalled(let attempts):
             detail = String(localized: "连续 \(attempts) 次没有收到新的音频。断点已保留，把录音豆靠近电脑后再点下载。")
-            state = exhausted ? .retryPaused : .queued; reasonCode = "stalled"
+            state = requeue ? .queued : .retryPaused; reasonCode = "stalled"
         case .missingSlices(let count):
             detail = String(localized: "设备说传完了，但从头开始还缺 \(count) 片。断点已保留，可以重新下载。")
-            state = exhausted ? .retryPaused : .queued; reasonCode = "missingSlices"
+            state = requeue ? .queued : .retryPaused; reasonCode = "missingSlices"
         case .checkpointUnreadable:
             detail = String(localized: "磁盘上的断点损坏了。片段还在，可以重试；如果仍失败，请放弃后重新下载。")
             state = .retryPaused; reasonCode = "checkpointCorrupt"
@@ -1673,6 +1694,14 @@ final class BeanStore {
         if case .userPaused = reason {
             addLog("用户暂停下载 \(id)：保留断点 \(progress.contiguousSlices) 片")
             pumpProcessingIfIdle()
+            return
+        }
+        if requeue {
+            // 预算内：同一条任务放回队尾，真的会再试，不再只把状态写成 .queued。
+            addLog("按重试预算重排 \(id)（连续无进展 \(budget.consecutiveNoProgress) 次，断点 \(progress.contiguousSlices) 片）")
+            requeueForRetry(id)
+            pumpProcessingIfIdle()
+            startNextPull()
             return
         }
         let rec = recordings.first { $0.id == id }
@@ -1834,6 +1863,11 @@ final class BeanStore {
     ) {
         guard let j = job, j.id == id else { return }
         let value = failure ?? .other(message ?? "")
+        var budget = j.retryBudget
+        // 只有重新握手/补片可能好转的原因才自动重排；解码、保存、内容不一致停下等用户。
+        let retry = TransferRetryPolicy.afterFailure(value, budget: &budget)
+        var requeue = false
+        if case .requeue = retry { requeue = true }
         let progress = snapshot ?? TransferProgress(fileID: id, receivedBytes: j.lastReceivedBytes,
                                                    expectedBytes: nil, contiguousSlices: 0,
                                                    packetCount: 0, duplicateSlices: 0,
@@ -1849,33 +1883,30 @@ final class BeanStore {
 
         let state: TransferTaskState
         let reasonCode: String
-        switch value {
-        case .fileHeadMismatch:
-            state = .sourceChanged; reasonCode = "fileHeadMismatch"
-        case .fileHeadRejected(let code):
-            state = code == 1 ? .sourceMissing : .retryPaused
-            reasonCode = "fileHeadRejected:\(code)"
-        case .keyNotReady:
-            state = .queued; reasonCode = "keyNotReady"
-        case .unknownLength:
-            state = .retryPaused; reasonCode = "unknownLength"
-        case .coverageIncomplete, .endMismatch, .endWithoutFileHead, .decodeFailed, .saveFailed, .other:
-            state = .queued; reasonCode = "failed"
+        switch retry {
+        case .requeue(let s, let r):
+            state = s; reasonCode = r
+        case .pause(let s, let r):
+            state = s; reasonCode = r
         }
-        upsertRecord(id, state: state, reason: reasonCode)
+        upsertRecord(id, state: state, reason: reasonCode, noProgress: budget.consecutiveNoProgress)
         savePersistedTasks()
         addLog(makeDiagnostics(id: id, metrics: metrics ?? TransferReceiveMetrics(),
                                decodeMillis: 0, totalMillis: Date.now.timeIntervalSince(j.started) * 1000,
                                outcome: "failed/\(reasonCode)").logLine())
         addLog("下载失败：连续 \(progress.contiguousSlices) 片，已保留断点")
 
-        if let message {
+        if let message, !requeue {
             let rec = recordings.first { $0.id == id }
             recordTaskFailure(TaskFailure(kind: .download,
                                           title: rec?.displayTitle ?? String(localized: "录音 \(id)"),
                                           message: message, recordingID: id,
                                           isMaterial: rec?.isMaterial ?? false))
             problem = Problem(title: String(localized: "这条录音没下载下来"), detail: message, action: .device)
+        }
+        if requeue {
+            addLog("按重试预算重排 \(id)（连续无进展 \(budget.consecutiveNoProgress) 次）")
+            requeueForRetry(id)
         }
         pumpProcessingIfIdle()
         startNextPull()
