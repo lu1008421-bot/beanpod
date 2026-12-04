@@ -199,9 +199,9 @@ extension BeanStore {
         wifi?.phase = .closing
         let left = ids.filter { !stored.contains($0) }
         if cancelled {
-            setWiFiTaskStates(left, state: .retryPaused, reason: "wifiCancelled")
+            setWiFiTaskStates(left, state: .retryPaused, reason: "wifiCancelled", preservingSourceErrors: true)
         } else if !left.isEmpty {
-            setWiFiTaskStates(left, state: .retryPaused, reason: "wifiFailed")
+            setWiFiTaskStates(left, state: .retryPaused, reason: "wifiFailed", preservingSourceErrors: true)
         }
         wifi = nil
         wifiCancelRequested = false
@@ -361,6 +361,8 @@ extension BeanStore {
             var lastShown = Date.distantPast
             var done = false
             var skip = false
+            var skipState: TransferTaskState = .retryPaused
+            var skipReason = "wifiFailed"
             var lastFailure: String?
 
             attempt: while !done, !skip {
@@ -399,17 +401,23 @@ extension BeanStore {
                                 guard headID == id else { continue }
                                 if code == 1 || code == 2 {
                                     skip = true
+                                    skipState = code == 1 ? .sourceMissing : .retryPaused
+                                    skipReason = "fileHeadRejected:\(code)"
                                     lastFailure = String(localized: "录音豆说这个文件不在了或读不了（\(code)）")
                                     break receive
                                 }
                                 guard code == 0, let head = FileHead(packet: p) else {
                                     skip = true
+                                    skipState = .retryPaused
+                                    skipReason = "fileHeadRejected:\(code)"
                                     lastFailure = String(localized: "文件头结果码异常（\(code)）")
                                     break receive
                                 }
                                 if let expected = state.transfer.expectedBytes, let actual = head.audioBytes,
                                    abs(expected - actual) > Slice.dataSize * 2 {
                                     skip = true
+                                    skipState = .sourceChanged
+                                    skipReason = "sizeMismatch"
                                     lastFailure = String(localized: "文件长度与断点不一致，已保留原片段")
                                     break receive
                                 }
@@ -433,14 +441,16 @@ extension BeanStore {
                                     let decryptStart = DispatchTime.now().uptimeNanoseconds
                                     let plain = decryptor?.decrypt(slice.data, sequence: slice.sequence) ?? slice.data
                                     state.decryptMillis += Double(DispatchTime.now().uptimeNanoseconds - decryptStart) / 1_000_000
-                                    if slice.marked { state.marks.insert(slice.sequence) }
                                     switch state.transfer.acceptSlice(sequence: slice.sequence, decrypted: plain,
                                                                       generation: state.transfer.generation) {
                                     case .accepted:
+                                        if slice.marked { state.marks.insert(slice.sequence) }
                                         if state.firstSliceAt == nil { state.firstSliceAt = .now }
                                     case .conflict:
                                         if state.transfer.coverage.conflictCount > beforeConflicts {
                                             skip = true
+                                            skipState = .sourceChanged
+                                            skipReason = "overlapMismatch"
                                             lastFailure = String(localized: "重叠片内容与断点不一致，已保留原片段、没有混拼")
                                             break receive
                                         }
@@ -472,6 +482,8 @@ extension BeanStore {
                                     let tolerance = max(1000, Int(Double(expected) * 0.02))
                                     if abs(Int(expected) - Int(endDuration)) > tolerance {
                                         skip = true
+                                        skipState = .sourceChanged
+                                        skipReason = "durationMismatch"
                                         lastFailure = String(localized: "结束时长与断点不一致，已保留原片段")
                                         break receive
                                     }
@@ -520,10 +532,14 @@ extension BeanStore {
                 }
             }
 
-            if cancelled { break }
+            if cancelled {
+                _ = await state.persist(store: transferStore, deviceID: device,
+                                        durationMs: remote.durationMs, createdAt: t0)
+                break
+            }
             if skip {
                 failure = lastFailure ?? String(localized: "这条录音没有传完")
-                setWiFiTaskStates([id], state: .retryPaused, reason: "wifiFailed")
+                setWiFiTaskStates([id], state: skipState, reason: skipReason)
                 pull = nil
                 continue
             }

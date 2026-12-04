@@ -663,8 +663,16 @@ final class BeanStore {
     }
 
     /// Wi‑Fi 任务状态使用同一份 queue.json；retryPaused 会阻止回连后自动被 BLE 拉起。
-    func setWiFiTaskStates(_ ids: [UInt32], state: TransferTaskState, reason: String) {
-        for id in ids { upsertRecord(id, state: state, reason: reason) }
+    func setWiFiTaskStates(_ ids: [UInt32], state: TransferTaskState, reason: String,
+                           preservingSourceErrors: Bool = false) {
+        for id in ids {
+            if preservingSourceErrors,
+               let existing = record(for: id)?.state,
+               existing == .sourceChanged || existing == .sourceMissing {
+                continue
+            }
+            upsertRecord(id, state: state, reason: reason)
+        }
         savePersistedTasks()
     }
     /// 把一条录音从下载里拿掉：排着队的取消排队，正在传的停下。

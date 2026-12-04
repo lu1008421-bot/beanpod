@@ -357,4 +357,109 @@ struct WiFiTransportTests {
         #expect(factory.createdCount == 6)
         connection.close()
     }
+
+    @Test("预算耗尽前和用户取消时均先落盘最近连续片段，磁盘断点完整可恢复")
+    func budgetExhaustionAndCancelStillPersistLatestContiguousBytes() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wifi-persist-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TransferStore(root: root)
+        let device = "dev-wifi"
+        let fileID: UInt32 = 88
+        let totalSlices: UInt32 = 12
+        let expectedBytes = Int(totalSlices) * Slice.dataSize
+
+        var transfer = FileTransfer(fileID: fileID, expectedBytes: expectedBytes, generation: generation)
+        transfer.beginAttempt(generation)
+        _ = transfer.acceptHead(FileHead(packet: headPacket(fileID: fileID, sizeUnits: totalSlices * 166))!,
+                                statusCode: 0, keyAvailable: true, generation: generation)
+
+        var persistedBytes = 0
+        func persistLatest() async -> Bool {
+            let contiguous = transfer.coverage.contiguousData
+            guard contiguous.count > persistedBytes else { return true }
+            let update = CheckpointUpdate(
+                deviceID: device, fileID: fileID,
+                expectedBytes: expectedBytes, expectedSlices: totalSlices,
+                durationMs: 240, createdAt: .now,
+                startOffset: persistedBytes, contiguousSlices: transfer.coverage.contiguousCount,
+                newBytes: Data(contiguous[persistedBytes...])
+            )
+            guard (try? await store.writeCheckpoint(update)) != nil else { return false }
+            persistedBytes = contiguous.count
+            return true
+        }
+
+        let s1 = FakeSocket([.binary(Data([1])), .closed("cut-1")])
+        let s2 = FakeSocket([.binary(Data([2])), .closed("cut-2")])
+        let s3 = FakeSocket([.binary(Data([3])), .closed("cut-3")])
+        let factory = FakeFactory([s1, s2, s3])
+        let connection = WiFiConnection(factory: factory, host: "10.0.0.1", port: 9_000, tls: true, timeout: 1)
+        let file = WiFiFileSession(connection: connection)
+
+        func receiveSlices(_ range: Range<UInt32>) {
+            for seq in range {
+                for slice in Slice.parse(slicePacket(sequence: seq, fill: UInt8(0x20 + seq))) {
+                    #expect(transfer.acceptSlice(sequence: slice.sequence, decrypted: slice.data,
+                                                 generation: transfer.generation) == .accepted(sequence: seq))
+                }
+            }
+        }
+
+        // 第 1–3 次连接各收 2 片并在断线后先落盘、再判预算。
+        #expect((await connection.connect(maxAttempts: 1)).connected)
+        receiveSlices(0..<2)
+        _ = await connection.next()
+        _ = await connection.next()
+        #expect(file.beginReconnect(afterPersisting: await persistLatest()) == .reconnected(number: 1))
+
+        #expect((await connection.connect(maxAttempts: 1)).connected)
+        receiveSlices(2..<4)
+        _ = await connection.next()
+        _ = await connection.next()
+        #expect(file.beginReconnect(afterPersisting: await persistLatest()) == .reconnected(number: 2))
+
+        #expect((await connection.connect(maxAttempts: 1)).connected)
+        receiveSlices(4..<6)
+        _ = await connection.next()
+        _ = await connection.next()
+        // 第 3 次断线预算耗尽，但最后 2 片（4..<6）必须已写入磁盘。
+        #expect(file.beginReconnect(afterPersisting: await persistLatest()) == .budgetExhausted)
+        let afterExhausted = try #require(await store.load(deviceID: device, fileID: fileID))
+        #expect(afterExhausted.checkpoint.contiguousSlices == 6)
+
+        // 用户手动重试/再续收 2 片（6..<8）后主动取消，取消前同样先落盘。
+        receiveSlices(6..<8)
+        #expect(await persistLatest())
+        let afterCancel = try #require(await store.load(deviceID: device, fileID: fileID))
+        #expect(afterCancel.checkpoint.contiguousSlices == 8)
+        let expected = (0..<8).flatMap { [UInt8](repeating: UInt8(0x20 + $0), count: Slice.dataSize) }
+        #expect(Array(afterCancel.data) == expected)
+    }
+
+    @Test("Wi-Fi 取消前落盘且收尾保护源文件异常状态，标记只收 accepted 切片")
+    func wifiSyncFlushesCheckpointOnCancelAndPreservesSourceState() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let wifiSync = try String(contentsOf: root.appendingPathComponent("App/WiFiSync.swift"), encoding: .utf8)
+        let beanStore = try String(contentsOf: root.appendingPathComponent("Shared/BeanStore.swift"), encoding: .utf8)
+
+        #expect(wifiSync.contains("preservingSourceErrors: true"))
+        #expect(wifiSync.contains("skipState = code == 1 ? .sourceMissing : .retryPaused"))
+        #expect(wifiSync.contains("skipReason = \"overlapMismatch\""))
+        #expect(wifiSync.contains("if cancelled {\n                _ = await state.persist("))
+        #expect(beanStore.contains("preservingSourceErrors: Bool = false"))
+
+        // 只在 accepted 分支写入标记。
+        let acceptedSliceRange = try #require(wifiSync.range(of: "case .accepted:\n                                        if slice.marked { state.marks.insert(slice.sequence) }"))
+        #expect(!acceptedSliceRange.isEmpty)
+
+        // sourceMissing / sourceChanged 不被自动恢复重启。
+        let missing = TransferTaskRecord(deviceID: "d", fileID: 1, expectedBytes: 1600, durationMs: 200,
+                                         createdAt: .now, queueIndex: 1, state: .sourceMissing, reason: "fileHeadRejected:1")
+        let changed = TransferTaskRecord(deviceID: "d", fileID: 2, expectedBytes: 1600, durationMs: 200,
+                                         createdAt: .now, queueIndex: 2, state: .sourceChanged, reason: "overlapMismatch")
+        #expect(!missing.isResumable && !changed.isResumable)
+    }
 }
