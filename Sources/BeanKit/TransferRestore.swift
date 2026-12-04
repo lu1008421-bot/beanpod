@@ -176,12 +176,13 @@ public enum TransferStartGate {
         linkReady: Bool,
         encryptionReady: Bool,
         wifiActive: Bool,
-        recordState: TransferTaskState?
+        recordState: TransferTaskState?,
+        sessionResetPending: Bool = false
     ) -> TransferStartGateDecision {
         if hasActiveJob || wifiActive || recordState != .receiving {
             return .abort
         }
-        if !linkReady || !encryptionReady {
+        if !linkReady || !encryptionReady || sessionResetPending {
             return .markWaitingForDevice
         }
         return .proceed

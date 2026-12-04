@@ -392,6 +392,10 @@ final class BeanStore {
     @ObservationIgnored private var startingPull = false
     /// 正在异步准备中的任务 ID，供断线或取消全部下载时一并更新记录状态。
     @ObservationIgnored private var startingPullID: UInt32?
+    /// 中止离线传输后，设备的传输会话不会随 stopTransfer 立即结束；
+    /// 在链路重置完成前不能再请求下一个文件，否则设备会用结果码 4 拒绝。
+    @ObservationIgnored private var sessionResetPending = false
+    @ObservationIgnored private var sessionResetTask: Task<Void, Never>?
     /// 本次任务最近一次断开的 error domain/code 与恢复原因。
     @ObservationIgnored private var lastDisconnectError: (domain: String, code: Int)?
     @ObservationIgnored private var recoveryReason: String?
@@ -631,7 +635,11 @@ final class BeanStore {
 
     // Wi‑Fi 快传要用到的几样（见 WiFiSync.swift）
     var sessionCrypto: CryptoSession { crypto }
-    func dropBLEForWiFi() { autoConnectAllowed = false; ble.disconnect(forget: false) }
+    func dropBLEForWiFi() {
+        cancelTransferSessionReset()
+        autoConnectAllowed = false
+        ble.disconnect(forget: false)
+    }
     func resumeBLEAfterWiFi() { autoConnectAllowed = true; ble.reconnect() }
     /// BLE/Wi‑Fi 共用的活动断言入口。
     func beginTransferActivity() { transferActivity.begin() }
@@ -641,6 +649,7 @@ final class BeanStore {
     /// 不清空片段、不自动标取消；后续用户选择“改用蓝牙”时还能从这里继续。
     @discardableResult
     func pauseActiveBLEForWiFi() async -> Bool {
+        cancelTransferSessionReset()
         let active = job != nil
         if let running = job {
             let id = running.id
@@ -689,15 +698,30 @@ final class BeanStore {
     func isQueued(_ id: UInt32) -> Bool {
         queue.contains(id) || (wifi.map { $0.waiting.contains(id) } ?? false)
     }
-    func connect(_ device: FoundDevice) { deviceName = device.name; ble.connect(device.id) }
-    func disconnect(forget: Bool = true) { autoConnectAllowed = false; ble.disconnect(forget: forget) }
+    func connect(_ device: FoundDevice) {
+        cancelTransferSessionReset()
+        deviceName = device.name
+        ble.connect(device.id)
+    }
+    func disconnect(forget: Bool = true) {
+        cancelTransferSessionReset()
+        autoConnectAllowed = false
+        ble.disconnect(forget: forget)
+    }
     var waitingForKnownDevice: Bool { link == .connecting && ble.hasRememberedDevice }
 
     private func linkChanged(_ new: BLEClient.Link) {
         let old = link
         link = new
-        if new == .ready, old != .ready { toast("checkmark.circle.fill", String(localized: "录音豆已连接")); Self.chime() }
-        if old == .ready, new != .ready, wifi == nil { toast("wifi.slash", String(localized: "录音豆已断开")) }
+        if new == .ready, old != .ready {
+            if sessionResetPending { addLog("录音豆回连，离线传输会话已重置，等待密钥协商") }
+            cancelTransferSessionReset()
+            toast("checkmark.circle.fill", String(localized: "录音豆已连接"))
+            Self.chime()
+        }
+        if old == .ready, new != .ready, wifi == nil, !sessionResetPending {
+            toast("wifi.slash", String(localized: "录音豆已断开"))
+        }
         poller?.cancel()
         guard new == .ready else {
             connectionGeneration &+= 1
@@ -1281,8 +1305,17 @@ final class BeanStore {
 
     /// 用户主动暂停下载：保留片段，不自动重启。
     func pauseDownload(_ id: UInt32) {
-        if job?.id == id {
-            pausePull(id, .userPaused)
+        guard savingTransferID != id else { return }
+        if let running = job, running.id == id {
+            let pipeline = running.pipeline
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.job, current.id == id,
+                      current.pipeline === pipeline, self.savingTransferID != id else { return }
+                let snapshot = await pipeline.snapshot()
+                guard let current = self.job, current.id == id,
+                      current.pipeline === pipeline, self.savingTransferID != id else { return }
+                self.pausePull(id, .userPaused, snapshot: snapshot, recoveredBytes: snapshot.receivedBytes)
+            }
             return
         }
         queue.removeAll { $0 == id }
@@ -1312,9 +1345,12 @@ final class BeanStore {
             lastPipeline = pipeline
             transferActivity.end()
             ble.send(Command.stopTransfer())
+            prepareTransferSessionReset("abandon")
             pipeline.stop(flush: false) { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.transferStore.discard(deviceID: device, fileID: id)
+                    guard let self else { return }
+                    self.transferStore.discard(deviceID: device, fileID: id)
+                    self.beginTransferSessionReconnect()
                 }
             }
         } else {
@@ -1329,7 +1365,7 @@ final class BeanStore {
 
     private func startNextPull() {
         guard job == nil, !startingPull, link == .ready, encryptionReady, wifi == nil,
-              !queue.isEmpty else {
+              !sessionResetPending, !queue.isEmpty else {
             pumpProcessingIfIdle()
             return
         }
@@ -1463,7 +1499,40 @@ final class BeanStore {
         let recordState: TransferTaskState? = if let id { record(for: id)?.state } else { nil }
         return TransferStartEnvironment(hasActiveJob: job != nil, linkReady: link == .ready,
                                         encryptionReady: encryptionReady, wifiActive: wifi != nil,
-                                        recordState: recordState)
+                                        recordState: recordState,
+                                        sessionResetPending: sessionResetPending)
+    }
+
+    /// 中止传输会留下设备端的离线会话。先由调用方发送 stopTransfer、落完检查点，
+    /// 再由这里断链并回连，避免下一条文件的文件头被设备以“忙”拒绝。
+    private func prepareTransferSessionReset(_ reason: String) {
+        guard !Self.demo, link == .ready else { return }
+        sessionResetPending = true
+        addLog("传输中止（\(reason)）：等待检查点落盘后重置蓝牙会话")
+    }
+
+    private func beginTransferSessionReconnect() {
+        guard !Self.demo, sessionResetPending, link == .ready else { return }
+        sessionResetTask?.cancel()
+        sessionResetTask = Task { @MainActor [weak self] in
+            // 给 stopTransfer 命令留出写入时间，避免断链时把它从待写队列清掉。
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self, !Task.isCancelled, self.sessionResetPending,
+                  self.link == .ready else { return }
+            self.addLog("重置离线传输会话：断开蓝牙")
+            self.ble.disconnect(forget: false)
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, self.sessionResetPending else { return }
+            self.autoConnectAllowed = true
+            self.addLog("回连录音豆，等待密钥重新协商")
+            self.ble.reconnect()
+        }
+    }
+
+    private func cancelTransferSessionReset() {
+        sessionResetTask?.cancel()
+        sessionResetTask = nil
+        sessionResetPending = false
     }
 
     private func attachPipelineCallbacks(_ pipeline: TransferReceivePipeline, id: UInt32) {
@@ -1725,8 +1794,11 @@ final class BeanStore {
         receiveSlot.deactivate(pipeline)
         lastPipeline = pipeline
         transferActivity.end()
-        pipeline.stop(flush: true)
         ble.send(Command.stopTransfer())
+        prepareTransferSessionReset("suspend")
+        pipeline.stop(flush: true) { [weak self] in
+            MainActor.assumeIsolated { self?.beginTransferSessionReconnect() }
+        }
 
         let detail: String
         let state: TransferTaskState
@@ -1757,9 +1829,9 @@ final class BeanStore {
         addLog(makeDiagnostics(id: id, metrics: metrics ?? TransferReceiveMetrics(),
                                decodeMillis: 0, totalMillis: Date.now.timeIntervalSince(j.started) * 1000,
                                outcome: "paused/\(reasonCode)").logLine())
-        addLog("暂停时已保留 \(recoveredBytes) 字节断点，连续 \(progress.contiguousSlices) 片")
+        addLog("暂停时已保留 \(progress.receivedBytes) 字节断点，连续 \(progress.contiguousSlices) 片")
         if case .userPaused = reason {
-            addLog("用户暂停下载 \(id)：保留断点 \(progress.contiguousSlices) 片")
+            addLog("用户暂停下载 \(id)：保留 \(progress.receivedBytes) 字节、\(progress.contiguousSlices) 片断点")
             advanceQueueAfterStartAttempt()
             return
         }
@@ -1790,13 +1862,16 @@ final class BeanStore {
         receiveSlot.deactivate(pipeline)
         lastPipeline = pipeline
         transferActivity.end()
-        pipeline.stop(flush: true)
         ble.send(Command.stopTransfer())
+        prepareTransferSessionReset("cancel")
+        pipeline.stop(flush: true) { [weak self] in
+            MainActor.assumeIsolated { self?.beginTransferSessionReconnect() }
+        }
         upsertRecord(id, state: .cancelled, reason: "cancelled")
         savePersistedTasks()
         addLog("已取消下载 \(id)")
         pumpProcessingIfIdle()
-        startNextPull()
+        advanceQueueAfterStartAttempt()
     }
 
     /// 异步落盘版：OggOpus 封装与 Opus 解码在后台串行执行，先写候选文件，
@@ -1945,8 +2020,11 @@ final class BeanStore {
         receiveSlot.deactivate(pipeline)
         lastPipeline = pipeline
         transferActivity.end()
-        pipeline.stop(flush: true)
         ble.send(Command.stopTransfer())
+        prepareTransferSessionReset("failed/\(String(describing: retry))")
+        pipeline.stop(flush: true) { [weak self] in
+            MainActor.assumeIsolated { self?.beginTransferSessionReconnect() }
+        }
 
         let state: TransferTaskState
         let reasonCode: String
@@ -1976,7 +2054,7 @@ final class BeanStore {
             requeueForRetry(id)
         }
         pumpProcessingIfIdle()
-        startNextPull()
+        advanceQueueAfterStartAttempt()
     }
 
     /// 设备是否在录音或还有未结束的录音（快传入口检查用）。

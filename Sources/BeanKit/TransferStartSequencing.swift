@@ -8,14 +8,19 @@ public struct TransferStartEnvironment: Equatable, Sendable {
     public var encryptionReady: Bool
     public var wifiActive: Bool
     public var recordState: TransferTaskState?
+    /// 中止传输后正在重置蓝牙会话。重置完成前不能请求下一个文件，
+    /// 否则设备会把残留会话当成“忙”，文件头返回 4。
+    public var sessionResetPending: Bool
 
     public init(hasActiveJob: Bool, linkReady: Bool, encryptionReady: Bool,
-                wifiActive: Bool, recordState: TransferTaskState?) {
+                wifiActive: Bool, recordState: TransferTaskState?,
+                sessionResetPending: Bool = false) {
         self.hasActiveJob = hasActiveJob
         self.linkReady = linkReady
         self.encryptionReady = encryptionReady
         self.wifiActive = wifiActive
         self.recordState = recordState
+        self.sessionResetPending = sessionResetPending
     }
 }
 
@@ -82,7 +87,8 @@ public enum TransferStartSequence {
                                    linkReady: environment.linkReady,
                                    encryptionReady: environment.encryptionReady,
                                    wifiActive: environment.wifiActive,
-                                   recordState: environment.recordState)
+                                   recordState: environment.recordState,
+                                   sessionResetPending: environment.sessionResetPending)
     }
 }
 
@@ -93,7 +99,8 @@ public enum TransferQueueAdvance {
     public static func canAdvance(queueEmpty: Bool,
                                   environment: TransferStartEnvironment) -> Bool {
         guard !queueEmpty, !environment.hasActiveJob, !environment.wifiActive,
-              environment.linkReady, environment.encryptionReady else { return false }
+              environment.linkReady, environment.encryptionReady,
+              !environment.sessionResetPending else { return false }
         return true
     }
 }

@@ -108,6 +108,10 @@ struct TransferRetryTests {
             hasActiveJob: false, linkReady: true, encryptionReady: false,
             wifiActive: false, recordState: .receiving
         ) == .markWaitingForDevice)
+        #expect(TransferStartGate.evaluate(
+            hasActiveJob: false, linkReady: true, encryptionReady: true,
+            wifiActive: false, recordState: .receiving, sessionResetPending: true
+        ) == .markWaitingForDevice)
 
         // 取消、用户暂停、放弃（nil）、切换 Wi-Fi 或已有活动任务：直接中止。
         for stoppedState: TransferTaskState? in [.cancelled, .pausedByUser, .retryPaused, nil] {
@@ -138,6 +142,8 @@ struct TransferRetryTests {
         #expect(text.contains("TransferProgressBudget"))
         #expect(text.contains("TransferStartSequence.awaitStart"))
         #expect(text.contains("TransferQueueAdvance.canAdvance"))
+        #expect(text.contains("prepareTransferSessionReset("))
+        #expect(text.contains("beginTransferSessionReconnect()"))
         // 完成后释放上一条管线的缓冲
         #expect(text.contains("self.lastPipeline = nil"))
     }

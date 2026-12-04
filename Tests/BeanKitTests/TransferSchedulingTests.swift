@@ -57,6 +57,26 @@ private func runtime(recordState: TransferTaskState?) -> TransferStartEnvironmen
                              wifiActive: false, recordState: recordState)
 }
 
+private func checkpointFor(_ id: UInt32, slices: UInt32 = 3) -> StoredTransfer {
+    let data = Data(repeating: 7, count: Int(slices) * Slice.dataSize)
+    return StoredTransfer(
+        checkpoint: TransferCheckpoint(
+            deviceID: "qa-device",
+            fileID: id,
+            expectedBytes: data.count,
+            expectedSlices: slices,
+            durationMs: slices * 20,
+            createdAt: Date(timeIntervalSinceReferenceDate: 0),
+            updatedAt: Date(timeIntervalSinceReferenceDate: 0),
+            contiguousSlices: slices,
+            contiguousBytes: data.count,
+            writeMillis: 1,
+            generation: 1
+        ),
+        data: data
+    )
+}
+
 @Test @MainActor func pausedStartingDownloadDoesNotStartButNextOneDoes() async {
     let scenario = StartScenario(environment: runtime(recordState: .receiving), queue: [100, 200])
     scenario.faultID = 100
@@ -116,6 +136,53 @@ private func runtime(recordState: TransferTaskState?) -> TransferStartEnvironmen
     #expect(scenario.started.isEmpty)
 }
 
+@Test @MainActor func sessionResetPendingWaitsForDeviceThenResumesCheckpoint() async {
+    let scenario = StartScenario(environment: runtime(recordState: .receiving), queue: [107, 207])
+    scenario.environment.sessionResetPending = true
+
+    await scenario.driveNext()
+
+    #expect(scenario.results[107] == .waitingForDevice)
+    #expect(!scenario.loadedIDs.contains(107))
+    #expect(scenario.started.isEmpty)
+    #expect(scenario.queue == [207])
+
+    let checkpoint = checkpointFor(207)
+    scenario.checkpoint = checkpoint
+    scenario.environment.sessionResetPending = false
+    await scenario.driveNext()
+
+    #expect(scenario.results[207] == .ready(checkpoint: checkpoint))
+    #expect(scenario.loadedIDs.contains(207))
+    #expect(scenario.started == [207])
+}
+
+@Test @MainActor func pausedTransferWithSessionResetHoldsQueueUntilDeviceReturns() async {
+    let scenario = StartScenario(environment: runtime(recordState: .receiving), queue: [108, 208, 308])
+    scenario.faultID = 108
+    scenario.faultPoint = .afterDrain
+    scenario.mutation = {
+        $0.environment.recordState = .pausedByUser
+        $0.environment.sessionResetPending = true
+    }
+
+    await scenario.driveNext()
+
+    #expect(scenario.results[108] == .aborted)
+    #expect(scenario.started.isEmpty)
+    #expect(scenario.queue == [208, 308])
+
+    let checkpoint = checkpointFor(208)
+    scenario.checkpoint = checkpoint
+    scenario.environment.recordState = .receiving
+    scenario.environment.sessionResetPending = false
+    await scenario.driveNext()
+
+    #expect(scenario.results[208] == .ready(checkpoint: checkpoint))
+    #expect(scenario.started == [208])
+    #expect(scenario.queue == [308])
+}
+
 @Test @MainActor func wifiSwitchDuringStartDoesNotLaunchBleDownload() async {
     let scenario = StartScenario(environment: runtime(recordState: .receiving), queue: [104, 204])
     scenario.faultID = 104
@@ -159,10 +226,12 @@ private func runtime(recordState: TransferTaskState?) -> TransferStartEnvironmen
     var noKey = ready; noKey.encryptionReady = false
     var wifi = ready; wifi.wifiActive = true
     var active = ready; active.hasActiveJob = true
+    var resetting = ready; resetting.sessionResetPending = true
 
     #expect(!TransferQueueAdvance.canAdvance(queueEmpty: false, environment: noLink))
     #expect(!TransferQueueAdvance.canAdvance(queueEmpty: false, environment: noKey))
     #expect(!TransferQueueAdvance.canAdvance(queueEmpty: false, environment: wifi))
     #expect(!TransferQueueAdvance.canAdvance(queueEmpty: false, environment: active))
+    #expect(!TransferQueueAdvance.canAdvance(queueEmpty: false, environment: resetting))
     #expect(!TransferQueueAdvance.canAdvance(queueEmpty: true, environment: ready))
 }
