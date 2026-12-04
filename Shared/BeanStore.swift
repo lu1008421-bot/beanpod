@@ -1325,6 +1325,27 @@ final class BeanStore {
         pumpProcessingIfIdle()
     }
 
+    private func canProceedStartingPull(_ id: UInt32) -> Bool {
+        switch TransferStartGate.evaluate(
+            hasActiveJob: job != nil,
+            linkReady: link == .ready,
+            encryptionReady: encryptionReady,
+            wifiActive: wifi != nil,
+            recordState: record(for: id)?.state
+        ) {
+        case .proceed:
+            return true
+        case .markWaitingForDevice:
+            if pull?.id == id { pull = nil }
+            upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
+            savePersistedTasks()
+            return false
+        case .abort:
+            if pull?.id == id { pull = nil }
+            return false
+        }
+    }
+
     private func startNextPull() {
         guard job == nil, !startingPull, link == .ready, encryptionReady, !queue.isEmpty else {
             pumpProcessingIfIdle()
@@ -1349,36 +1370,16 @@ final class BeanStore {
                 self.startingPull = false
                 self.startingPullID = nil
             }
-            func canProceed() -> Bool {
-                switch TransferStartGate.evaluate(
-                    hasActiveJob: self.job != nil,
-                    linkReady: self.link == .ready,
-                    encryptionReady: self.encryptionReady,
-                    wifiActive: self.wifi != nil,
-                    recordState: self.record(for: id)?.state
-                ) {
-                case .proceed:
-                    return true
-                case .markWaitingForDevice:
-                    if self.pull?.id == id { self.pull = nil }
-                    self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
-                    self.savePersistedTasks()
-                    return false
-                case .abort:
-                    if self.pull?.id == id { self.pull = nil }
-                    return false
-                }
-            }
 
             // 接收屏障：上一条管线已排队的包先处理完，再请求新文件。
             await self.lastPipeline?.drain()
-            guard canProceed() else { return }
+            guard self.canProceedStartingPull(id) else { return }
             // 上一条没有正常收完：让上一轮先彻底停下，再请求新文件。
             // 切片本身没有 fileID，这一步只能减少旧流混入；设备是否真的换流必须真机验证。
             if self.stopBeforeNextPull {
                 self.stopBeforeNextPull = false
                 try? await Task.sleep(for: .milliseconds(400))
-                guard canProceed() else { return }
+                guard self.canProceedStartingPull(id) else { return }
             }
 
             // 读磁盘断点。只信任检查点里的连续范围；sidecar 和片段对不上就从 0 开始。
@@ -1387,7 +1388,7 @@ final class BeanStore {
             if self.transferStore.partialByteCount(deviceID: device, fileID: id) > 0 {
                 checkpoint = await self.transferStore.load(deviceID: device, fileID: id)
             }
-            guard canProceed() else { return }
+            guard self.canProceedStartingPull(id) else { return }
             if let checkpoint, !checkpoint.data.isEmpty {
                 self.recoveryReason = self.recoveryReason ?? "checkpointResume"
                 self.addLog("从断点续传 \(id)：连续 \(checkpoint.checkpoint.contiguousSlices) 片，请求偏移 \(ResumeOverlap.requestUnits(contiguousSlices: checkpoint.checkpoint.contiguousSlices))（166 字节单元）")
