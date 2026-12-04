@@ -6,17 +6,18 @@ import Testing
 struct TransferPacingTests {
     @Test("进度节流每秒最多 4 次")
     func progressThrottleLimitsToFourPerSecond() {
-        var throttle = ProgressThrottle(maxPerSecond: 4, )
+        var throttle = ProgressThrottle(maxPerSecond: 4, now: Date(timeIntervalSince1970: 0))
         var timestamps: [TimeInterval] = []
         for i in 0..<200 {
             let now = Date(timeIntervalSince1970: Double(i) * 0.01)
             if throttle.shouldPublish(now: now) { timestamps.append(now.timeIntervalSince1970) }
         }
-        // 2 秒内最多 8 次；按 1 秒窗口分组，每组不超过 4 次。
-        #expect(timestamps.count <= 8)
+        // 2 秒跨两个 1 秒窗口，共 8 次，每个窗口各 4 次。
+        #expect(timestamps.count == 8)
         let buckets = Dictionary(grouping: timestamps) { Int(floor($0)) }
+        #expect(buckets.count == 2)
         for (_, values) in buckets {
-            #expect(values.count <= 4)
+            #expect(values.count == 4)
         }
     }
 

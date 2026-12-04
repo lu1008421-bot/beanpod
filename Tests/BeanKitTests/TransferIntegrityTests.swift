@@ -288,6 +288,41 @@ private func feed(_ t: inout FileTransfer, _ packet: Packet,
     #expect(t.observe(idleFor: 4, backlog: 0) == .finish)
 }
 
+@Test func stallFourAndTenSecondsRecoversCompleteAudio() {
+    let totalSlices: UInt32 = 6
+    let reference = (0..<totalSlices).map { [UInt8](repeating: UInt8(0x30 + $0), count: Slice.dataSize) }
+    var t = receivingTransfer(expectedSlices: totalSlices)
+    let t0 = Date.now
+
+    // 先收第 0、1 片，随后模拟 4 秒停顿。
+    #expect(feed(&t, slicePacket(sequence: 0, fill: 0x30), now: t0) == [.accepted(sequence: 0)])
+    #expect(feed(&t, slicePacket(sequence: 1, fill: 0x31), now: t0) == [.accepted(sequence: 1)])
+    let t4 = t0.addingTimeInterval(4)
+    #expect(t.observe(idleFor: t4.timeIntervalSince(t.lastProgress), backlog: 0, now: t4)
+        == .resumeFromGap(offset: 2 * 166))
+    #expect(t.state == .awaitingFileHead)
+
+    // 第一次按缺口续传后收到第 2、3 片，再模拟 10 秒停顿。
+    let g2 = t.generation
+    #expect(t.acceptHead(head(headPacket(fileID: 100, sizeUnits: totalSlices * 166)),
+                         statusCode: 0, keyAvailable: true, generation: g2, now: t4).isAccepted)
+    #expect(feed(&t, slicePacket(sequence: 2, fill: 0x32), generation: g2, now: t4) == [.accepted(sequence: 2)])
+    #expect(feed(&t, slicePacket(sequence: 3, fill: 0x33), generation: g2, now: t4) == [.accepted(sequence: 3)])
+    let t14 = t4.addingTimeInterval(10)
+    #expect(t.observe(idleFor: t14.timeIntervalSince(t.lastProgress), backlog: 0, now: t14)
+        == .resumeFromGap(offset: 4 * 166))
+
+    // 第二次续传收齐剩余第 4、5 片及结束通知。
+    let g3 = t.generation
+    #expect(t.acceptHead(head(headPacket(fileID: 100, sizeUnits: totalSlices * 166)),
+                         statusCode: 0, keyAvailable: true, generation: g3, now: t14).isAccepted)
+    #expect(feed(&t, slicePacket(sequence: 4, fill: 0x34), generation: g3, now: t14) == [.accepted(sequence: 4)])
+    #expect(feed(&t, slicePacket(sequence: 5, fill: 0x35), generation: g3, now: t14) == [.accepted(sequence: 5)])
+    #expect(t.acceptEnd(fileID: 100, durationMs: 120, generation: g3, now: t14) == .matched)
+    #expect(t.readiness == .ready(slices: totalSlices))
+    #expect(t.assembledData == Data(reference.flatMap { $0 }))
+}
+
 // MARK: - 未知总长
 
 @Test func unknownLengthNeedsMatchedEndAndDuration() {

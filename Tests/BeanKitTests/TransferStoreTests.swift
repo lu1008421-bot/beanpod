@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import BeanKit
@@ -417,4 +418,239 @@ private func task(_ id: UInt32, index: Int, state: TransferTaskState,
     #expect(loadedQueue.map(\.fileID) == [51])
     let stored = await store.load(deviceID: "device-abc", fileID: 51)
     #expect(stored?.data.count == 2 * Slice.dataSize)
+}
+
+// MARK: - 真实 Opus 音频续传与解码失败保护
+
+private func encodePadded160ByteOpusSlices(seconds: Int = 2) throws -> [[UInt8]] {
+    let pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false)!
+    let opus = try #require(OpusDecoder.opusFormat())
+    let encoder = try #require(AVAudioConverter(from: pcm, to: opus))
+    encoder.bitRate = 32_000
+    let src = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: AVAudioFrameCount(48000 * seconds))!
+    src.frameLength = src.frameCapacity
+    for i in 0..<Int(src.frameLength) {
+        src.floatChannelData![0][i] = 0.5 * sin(Float(i) * 2 * .pi * 440 / 48000)
+    }
+
+    var rawPackets: [Data] = []
+    nonisolated(unsafe) var pending: AVAudioPCMBuffer? = src
+    while true {
+        let out = AVAudioCompressedBuffer(format: opus, packetCapacity: 8, maximumPacketSize: 1500)
+        var err: NSError?
+        let status = encoder.convert(to: out, error: &err) { _, st in
+            if let b = pending { pending = nil; st.pointee = .haveData; return b }
+            st.pointee = .endOfStream; return nil
+        }
+        for n in 0..<Int(out.packetCount) {
+            let d = out.packetDescriptions![n]
+            rawPackets.append(Data(bytes: out.data.advanced(by: Int(d.mStartOffset)), count: Int(d.mDataByteSize)))
+        }
+        if status != .haveData { break }
+    }
+    #expect(rawPackets.count >= 95)
+
+    // RFC 6716 Code 3 单帧带 padding 封装为严格 160 字节切片，供 OggOpus 与 OpusDecoder 真实解码。
+    return try rawPackets.map { packet in
+        let bytes = Array(packet)
+        try #require(bytes.count >= 2 && bytes.count <= 157 && (bytes[0] & 0x03) == 0)
+        let padLen = 158 - bytes.count
+        var padded = [UInt8]()
+        padded.reserveCapacity(Slice.dataSize)
+        padded.append((bytes[0] & 0xFC) | 0x03)
+        padded.append(0x41)
+        padded.append(UInt8(padLen))
+        padded.append(contentsOf: bytes.dropFirst())
+        padded.append(contentsOf: repeatElement(0, count: padLen))
+        #expect(padded.count == Slice.dataSize)
+        return padded
+    }
+}
+
+private func opusHeadPacket(fileID: UInt32, slices: UInt32, sessionKey: [UInt8],
+                            fileKey: [UInt8], fileNonce: [UInt8], sessionNonce: [UInt8]) -> Packet {
+    let plainKey: [UInt8] = Array("soundcored3200".utf8) + fileKey
+    let encrypted = aesCTR(key: sessionKey, iv: sessionNonce, data: plainKey) ?? []
+    var payload = le32(fileID) + le32(slices * 166)
+    payload += fileNonce
+    payload += encrypted
+    payload += sessionNonce
+    payload += [0]
+    return Packet(raw: reply(0x1A, 0x07, status: 1, payload))
+}
+
+private func opusEncryptedSlicePacket(sequence: UInt32, plain: [UInt8], marked: Bool,
+                                      fileKey: [UInt8], fileNonce: [UInt8]) -> Packet {
+    let decryptor = FileDecryptor(key: fileKey, nonce: fileNonce)
+    let encrypted = decryptor.decrypt(plain, sequence: sequence)
+    let payload = le32(sequence) + [marked ? 1 : 0] + encrypted + [0]
+    return Packet(raw: reply(0x1A, 0x08, status: 1, payload))
+}
+
+private func opusDonePacket(fileID: UInt32, durationMs: UInt32) -> Packet {
+    Packet(raw: reply(0x1A, 0x0A, status: 1, [0] + le32(durationMs) + le32(fileID)))
+}
+
+@Test func resumedRealOpusAudioMatchesUninterruptedWAVDurationAndMarks() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("beankit-opus-resume-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let frames = try encodePadded160ByteOpusSlices(seconds: 2)
+    let totalSlices = UInt32(frames.count)
+    let expectedBytes = frames.count * Slice.dataSize
+    let durationMs = totalSlices * 20
+    let fileID: UInt32 = 808
+    let markedSequences: Set<UInt32> = [totalSlices - 5, totalSlices - 2]
+    let fileKey = [UInt8](repeating: 0x3A, count: 32)
+    let fileNonce = [UInt8](repeating: 0x71, count: 16)
+
+    // 路径 A：无中断完整接收 → 封装 Ogg + 解码 WAV，作为参考真值。
+    let refSessionKey = [UInt8](repeating: 0x11, count: 32)
+    let refSessionNonce = [UInt8](repeating: 0x22, count: 16)
+    let refPipeline = TransferReceivePipeline(
+        fileID: fileID, expectedBytes: expectedBytes,
+        generation: TransferGeneration(connection: 1, task: 1, attempt: 0),
+        decryptorFactory: FileKeyFactory(sessionKey: refSessionKey),
+        context: TransferReceiveContext(deviceID: "ref", durationMs: durationMs, createdAt: .now),
+        checkpointWriter: nil
+    )
+    refPipeline.start()
+    let refCompletion: TransferReceiveCompletion = await withCheckedContinuation { continuation in
+        refPipeline.onReady = { continuation.resume(returning: $0) }
+        refPipeline.ingest(opusHeadPacket(fileID: fileID, slices: totalSlices,
+                                          sessionKey: refSessionKey, fileKey: fileKey,
+                                          fileNonce: fileNonce, sessionNonce: refSessionNonce))
+        let packets = (0..<totalSlices).map { seq in
+            opusEncryptedSlicePacket(sequence: seq, plain: frames[Int(seq)],
+                                     marked: markedSequences.contains(seq),
+                                     fileKey: fileKey, fileNonce: fileNonce)
+        }
+        refPipeline.ingest(packets)
+        refPipeline.ingest(opusDonePacket(fileID: fileID, durationMs: durationMs))
+    }
+    let refWAV = dir.appendingPathComponent("reference.wav")
+    let refDuration = try OpusDecoder.writeWAV(packets: OggOpus.frames(fromRaw: refCompletion.data), to: refWAV)
+    let refWAVBytes = try Data(contentsOf: refWAV)
+    #expect(refCompletion.marks == markedSequences)
+
+    // 路径 B：10% / 50% / 90% 断线，每段换新会话密钥并从 TransferStore 检查点 + 3 片重叠校验恢复。
+    let store = TransferStore(root: dir.appendingPathComponent("Transfers", isDirectory: true))
+    let cuts = [totalSlices / 10, totalSlices / 2, (totalSlices * 9) / 10]
+    let created = Date.now
+
+    for (round, cut) in cuts.enumerated() {
+        let loaded = await store.load(deviceID: "dev-opus", fileID: fileID)
+        let persisted = loaded.map { [UInt8]($0.data) }
+        let startSlices = loaded?.checkpoint.contiguousSlices ?? 0
+        let sessionKey = [UInt8](repeating: UInt8(0x40 + round), count: 32)
+        let sessionNonce = [UInt8](repeating: UInt8(0x80 + round), count: 16)
+        let pipeline = TransferReceivePipeline(
+            fileID: fileID, expectedBytes: expectedBytes,
+            generation: TransferGeneration(connection: UInt32(round + 1), task: 1, attempt: 0),
+            resumingFrom: persisted,
+            decryptorFactory: FileKeyFactory(sessionKey: sessionKey),
+            context: TransferReceiveContext(deviceID: "dev-opus", durationMs: durationMs, createdAt: created),
+            checkpointWriter: { try store.writeCheckpointSynchronously($0) }
+        )
+        pipeline.start()
+        pipeline.ingest(opusHeadPacket(fileID: fileID, slices: totalSlices,
+                                       sessionKey: sessionKey, fileKey: fileKey,
+                                       fileNonce: fileNonce, sessionNonce: sessionNonce))
+        let firstSeq = startSlices > 0 ? ResumeOverlap.firstSequence(contiguousSlices: startSlices) : 0
+        let batch = (firstSeq..<cut).map { seq in
+            opusEncryptedSlicePacket(sequence: seq, plain: frames[Int(seq)],
+                                     marked: markedSequences.contains(seq),
+                                     fileKey: fileKey, fileNonce: fileNonce)
+        }
+        pipeline.ingest(batch)
+        await pipeline.drain()
+        pipeline.flushSynchronously()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            pipeline.stop(flush: false) { continuation.resume() }
+        }
+        let after = try #require(await store.load(deviceID: "dev-opus", fileID: fileID))
+        #expect(after.checkpoint.contiguousSlices == cut)
+    }
+
+    // 90% → 100% 最终段：从最后一次检查点恢复并送入重叠片 + 剩余片 + 结束帧。
+    let finalLoaded = try #require(await store.load(deviceID: "dev-opus", fileID: fileID))
+    let finalStart = finalLoaded.checkpoint.contiguousSlices
+    #expect(finalStart == cuts.last)
+    let finalSessionKey = [UInt8](repeating: 0x99, count: 32)
+    let finalSessionNonce = [UInt8](repeating: 0xAA, count: 16)
+    let finalPipeline = TransferReceivePipeline(
+        fileID: fileID, expectedBytes: expectedBytes,
+        generation: TransferGeneration(connection: 99, task: 1, attempt: 0),
+        resumingFrom: [UInt8](finalLoaded.data),
+        decryptorFactory: FileKeyFactory(sessionKey: finalSessionKey),
+        context: TransferReceiveContext(deviceID: "dev-opus", durationMs: durationMs, createdAt: created),
+        checkpointWriter: { try store.writeCheckpointSynchronously($0) }
+    )
+    finalPipeline.start()
+    let resumedCompletion: TransferReceiveCompletion = await withCheckedContinuation { continuation in
+        finalPipeline.onReady = { continuation.resume(returning: $0) }
+        finalPipeline.ingest(opusHeadPacket(fileID: fileID, slices: totalSlices,
+                                            sessionKey: finalSessionKey, fileKey: fileKey,
+                                            fileNonce: fileNonce, sessionNonce: finalSessionNonce))
+        let firstSeq = ResumeOverlap.firstSequence(contiguousSlices: finalStart)
+        let tailPackets = (firstSeq..<totalSlices).map { seq in
+            opusEncryptedSlicePacket(sequence: seq, plain: frames[Int(seq)],
+                                     marked: markedSequences.contains(seq),
+                                     fileKey: fileKey, fileNonce: fileNonce)
+        }
+        finalPipeline.ingest(tailPackets)
+        finalPipeline.ingest(opusDonePacket(fileID: fileID, durationMs: durationMs))
+    }
+
+    let resumedWAV = dir.appendingPathComponent("resumed.wav")
+    let resumedOgg = dir.appendingPathComponent("resumed.ogg")
+    let resumedPackets = OggOpus.frames(fromRaw: resumedCompletion.data)
+    try OggOpus.mux(packets: resumedPackets).write(to: resumedOgg)
+    let resumedDuration = try OpusDecoder.writeWAV(packets: resumedPackets, to: resumedWAV)
+    let resumedWAVBytes = try Data(contentsOf: resumedWAV)
+
+    #expect(resumedCompletion.data == refCompletion.data)
+    #expect(resumedCompletion.marks == refCompletion.marks)
+    #expect(resumedDuration == refDuration)
+    #expect(resumedWAVBytes == refWAVBytes)
+    #expect(OggOpus.packets(fromOgg: try Data(contentsOf: resumedOgg)).count == frames.count)
+}
+
+@Test func decodeFailureProtectsExistingValidAudioFiles() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("beankit-decode-fail-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let wav = dir.appendingPathComponent("42.wav")
+    let ogg = dir.appendingPathComponent("42.ogg")
+    let existingWAV = Data("valid-existing-wav".utf8)
+    let existingOGG = Data("valid-existing-ogg".utf8)
+    try existingWAV.write(to: wav)
+    try existingOGG.write(to: ogg)
+
+    let candidateOGG = dir.appendingPathComponent(".42.candidate.ogg")
+    let candidateWAV = dir.appendingPathComponent(".42.candidate.wav")
+    defer {
+        try? FileManager.default.removeItem(at: candidateOGG)
+        try? FileManager.default.removeItem(at: candidateWAV)
+    }
+
+    // 构造无法解出有效声音的损坏切片（160 字节全 0 非法长度/帧）。
+    let corruptPackets = [Data](repeating: Data(repeating: 0x00, count: Slice.dataSize), count: 5)
+    try OggOpus.mux(packets: corruptPackets).write(to: candidateOGG)
+
+    // 先写候选并解码：必须抛错且不能执行替换提交。
+    #expect(throws: (any Error).self) {
+        _ = try OpusDecoder.writeWAV(packets: corruptPackets, to: candidateWAV)
+        try AudioFileCommit.replace([
+            .init(candidate: candidateWAV, destination: wav),
+            .init(candidate: candidateOGG, destination: ogg),
+        ])
+    }
+
+    #expect(try Data(contentsOf: wav) == existingWAV)
+    #expect(try Data(contentsOf: ogg) == existingOGG)
+    let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".bak") }
+    #expect(leftovers.isEmpty)
 }

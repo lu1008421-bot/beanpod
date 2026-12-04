@@ -311,7 +311,8 @@ public final class TransferReceivePipeline: @unchecked Sendable {
                 fail(.unknownLength)
             case .waitingForMoreData(let missing):
                 let decision = transfer.observe(idleFor: 3, backlog: 0)
-                if case .resumeFromGap(let offset) = decision {
+                switch decision {
+                case .resumeFromGap(let offset):
                     metrics.resumeCount += 1
                     let contiguous = transfer.coverage.contiguousCount
                     deliver {
@@ -319,8 +320,12 @@ public final class TransferReceivePipeline: @unchecked Sendable {
                     }
                     publishProgress(force: true)
                     deliver { self.onResume(offset, contiguous) }
-                } else if case .finish = decision {
+                case .finish:
                     complete()
+                case .pause(let reason):
+                    pause(reason)
+                case .keepObserving, .drainQueue:
+                    break
                 }
             case .endNotReceived, .notReceiving:
                 break

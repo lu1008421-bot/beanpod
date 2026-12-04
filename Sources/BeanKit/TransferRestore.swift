@@ -137,3 +137,53 @@ public enum TransferRetryPolicy {
         return .requeue(state: .queued, reason: reason)
     }
 }
+
+// MARK: - 断点进度与重连预算防清零
+
+/// 从断点恢复时，进度从磁盘基线开始；只有比基线真正多出新字节才重置连续无进展计数，
+/// 避免管线汇报“当前连续字节 == 断点字节”时反复把预算清零。
+public struct TransferProgressBudget: Equatable, Sendable {
+    public private(set) var baselineBytes: Int
+    public var retryBudget: RetryBudget
+
+    public init(baselineBytes: Int, retryBudget: RetryBudget = RetryBudget()) {
+        self.baselineBytes = max(0, baselineBytes)
+        self.retryBudget = retryBudget
+    }
+
+    @discardableResult
+    public mutating func observe(receivedBytes: Int) -> Bool {
+        guard receivedBytes > baselineBytes else { return false }
+        baselineBytes = receivedBytes
+        retryBudget.reset()
+        return true
+    }
+}
+
+// MARK: - 异步启动门禁
+
+public enum TransferStartGateDecision: Equatable, Sendable {
+    case proceed
+    case markWaitingForDevice
+    case abort
+}
+
+/// `startNextPull()` 在 `await` 排空、等待或加载检查点之后必须再次校验启动门禁，
+/// 防止等待期间发生的断线、取消、暂停、放弃或切到 Wi‑Fi 仍启动幽灵接收任务。
+public enum TransferStartGate {
+    public static func evaluate(
+        hasActiveJob: Bool,
+        linkReady: Bool,
+        encryptionReady: Bool,
+        wifiActive: Bool,
+        recordState: TransferTaskState?
+    ) -> TransferStartGateDecision {
+        if hasActiveJob || wifiActive || recordState != .receiving {
+            return .abort
+        }
+        if !linkReady || !encryptionReady {
+            return .markWaitingForDevice
+        }
+        return .proceed
+    }
+}

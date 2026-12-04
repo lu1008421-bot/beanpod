@@ -197,4 +197,32 @@ struct TransferReceivePipelineTests {
         #expect(completion.data.count == 2 * Slice.dataSize)
         #expect(logs.with { $0.contains { $0.contains("检查点写入失败") } })
     }
+
+    @Test("缺片时连续 3 轮收到结束通知按预算暂停，不再永久挂起")
+    func missingSlicesEndExhaustionEmitsPauseInsteadOfHanging() async {
+        let context = Context(slices: 4)
+        let resumes = LockedBox<Int>(0)
+
+        let pausedReason: TransferPauseReason = await withCheckedContinuation { continuation in
+            context.pipeline.onResume = { _, _ in
+                resumes.with { $0 += 1 }
+                // 模拟设备重试仍没补齐第 2 片，直接再次发文件头和结束帧。
+                context.pipeline.ingest(headPacket(fileID: 900, slices: 4))
+                context.pipeline.ingest(donePacket(fileID: 900))
+            }
+            context.pipeline.onPause = { reason, _, _, _ in
+                continuation.resume(returning: reason)
+            }
+            context.pipeline.ingest(headPacket(fileID: 900, slices: 4))
+            context.pipeline.ingest([
+                slicePacket(0, plain: plainSlice(0)),
+                slicePacket(1, plain: plainSlice(1)),
+                slicePacket(3, plain: plainSlice(3)),
+            ])
+            context.pipeline.ingest(donePacket(fileID: 900))
+        }
+
+        #expect(resumes.with { $0 } == 2)
+        #expect(pausedReason == .missingSlices(count: 2))
+    }
 }

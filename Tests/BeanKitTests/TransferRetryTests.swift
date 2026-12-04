@@ -67,6 +67,65 @@ struct TransferRetryTests {
         #expect(!TransferRetryPolicy.afterStall(budget: &budget, reason: "stalled").isPause)
     }
 
+    @Test("带检查点恢复且无新增字节时不误清零重试预算，收到新字节才清零")
+    func resumedCheckpointWithoutNewBytesDoesNotResetRetryBudget() {
+        var progressBudget = TransferProgressBudget(
+            baselineBytes: 16_000,
+            retryBudget: RetryBudget(consecutiveNoProgress: 2)
+        )
+        // 管线汇报等于断点基线的字节数：不能重置预算。
+        let sameAsBaseline = progressBudget.observe(receivedBytes: 16_000)
+        let lowerThanBaseline = progressBudget.observe(receivedBytes: 15_840)
+        #expect(!sameAsBaseline)
+        #expect(!lowerThanBaseline)
+        #expect(progressBudget.retryBudget.consecutiveNoProgress == 2)
+
+        // 再次无进展停顿，第 3 次必须进入 retryPaused，而不是无限重试。
+        var budget = progressBudget.retryBudget
+        #expect(TransferRetryPolicy.afterStall(budget: &budget, reason: "stalled")
+            == .pause(state: .retryPaused, reason: "stalled"))
+
+        // 真正跨过断点基线收到新片才清零。
+        let advanced = progressBudget.observe(receivedBytes: 16_160)
+        #expect(advanced)
+        #expect(progressBudget.baselineBytes == 16_160)
+        #expect(progressBudget.retryBudget.consecutiveNoProgress == 0)
+    }
+
+    @Test("异步启动门禁在断线、取消、暂停、切 Wi-Fi 或已有任务时阻断启动")
+    func startGateBlocksRaceAfterDisconnectCancelPauseOrWiFi() {
+        #expect(TransferStartGate.evaluate(
+            hasActiveJob: false, linkReady: true, encryptionReady: true,
+            wifiActive: false, recordState: .receiving
+        ) == .proceed)
+
+        // 断线或握手未就绪：记为等待设备回来。
+        #expect(TransferStartGate.evaluate(
+            hasActiveJob: false, linkReady: false, encryptionReady: true,
+            wifiActive: false, recordState: .receiving
+        ) == .markWaitingForDevice)
+        #expect(TransferStartGate.evaluate(
+            hasActiveJob: false, linkReady: true, encryptionReady: false,
+            wifiActive: false, recordState: .receiving
+        ) == .markWaitingForDevice)
+
+        // 取消、用户暂停、放弃（nil）、切换 Wi-Fi 或已有活动任务：直接中止。
+        for stoppedState: TransferTaskState? in [.cancelled, .pausedByUser, .retryPaused, nil] {
+            #expect(TransferStartGate.evaluate(
+                hasActiveJob: false, linkReady: true, encryptionReady: true,
+                wifiActive: false, recordState: stoppedState
+            ) == .abort)
+        }
+        #expect(TransferStartGate.evaluate(
+            hasActiveJob: false, linkReady: true, encryptionReady: true,
+            wifiActive: true, recordState: .receiving
+        ) == .abort)
+        #expect(TransferStartGate.evaluate(
+            hasActiveJob: true, linkReady: true, encryptionReady: true,
+            wifiActive: false, recordState: .receiving
+        ) == .abort)
+    }
+
     @Test("BeanStore 已接入断线保留与有界重排")
     func beanStoreUsesThePolicies() throws {
         let root = URL(fileURLWithPath: #filePath)
@@ -76,6 +135,8 @@ struct TransferRetryTests {
         #expect(text.contains("requeueForRetry("))
         #expect(text.contains("TransferRetryPolicy.afterStall"))
         #expect(text.contains("TransferRetryPolicy.afterFailure"))
+        #expect(text.contains("TransferProgressBudget"))
+        #expect(text.contains("TransferStartGate.evaluate"))
         // 完成后释放上一条管线的缓冲
         #expect(text.contains("self.lastPipeline = nil"))
     }

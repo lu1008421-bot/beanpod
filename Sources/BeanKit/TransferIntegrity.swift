@@ -478,8 +478,13 @@ public struct FileTransfer: Equatable, Sendable {
             lastProgress = now
             return .resumeFromGap(offset: coverage.resumeUnits)
         }
-        state = .paused(.missingSlices(count: max(0, Int((expectedSlices ?? coverage.contiguousCount) - coverage.contiguousCount))))
-        return .pause(.stalled(noProgressAttempts: noProgressStalls))
+        let expected = expectedSlices ?? coverage.contiguousCount
+        let missing = expected > coverage.contiguousCount ? Int(expected - coverage.contiguousCount) : 0
+        let reason: TransferPauseReason = endMatched
+            ? .missingSlices(count: missing)
+            : .stalled(noProgressAttempts: noProgressStalls)
+        state = .paused(reason)
+        return .pause(reason)
     }
 
     // MARK: 状态迁移

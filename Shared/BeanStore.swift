@@ -390,6 +390,8 @@ final class BeanStore {
     @ObservationIgnored private var stopBeforeNextPull = false
     /// 正在异步读断点/建管线；避免重复进入 startNextPull。
     @ObservationIgnored private var startingPull = false
+    /// 正在异步准备中的任务 ID，供断线或取消全部下载时一并更新记录状态。
+    @ObservationIgnored private var startingPullID: UInt32?
     /// 本次任务最近一次断开的 error domain/code 与恢复原因。
     @ObservationIgnored private var lastDisconnectError: (domain: String, code: Int)?
     @ObservationIgnored private var recoveryReason: String?
@@ -429,9 +431,10 @@ final class BeanStore {
         let started = Date.now
         var createdAt: Date
         var queueIndex: Int
-        /// 带标记的切片序号在管线里；主线程只保留重试预算和最近进度。
-        var retryBudget = RetryBudget()
-        var lastReceivedBytes = 0
+        /// 带标记的切片序号在管线里；主线程只保留重试预算与断点进度基线。
+        var progressBudget: TransferProgressBudget
+        var retryBudget: RetryBudget { progressBudget.retryBudget }
+        var lastReceivedBytes: Int { progressBudget.baselineBytes }
         var id: UInt32 { pipeline.fileID }
     }
 
@@ -694,6 +697,7 @@ final class BeanStore {
             if let job, savingTransferID != job.id { suspendPull(job.id) }
             // 排队的任务连同顺序一起落到 Transfers/queue.json，回连后恢复；不依赖自动下载开关。
             if !Self.demo {
+                if let sid = startingPullID { upsertRecord(sid, state: .waitingForDevice, reason: "disconnected") }
                 for id in queue { upsertRecord(id, state: .waitingForDevice, reason: "disconnected") }
             }
             // 录音中断线：实时字幕收个尾关掉。不关的话它会一直挂着，以后每次录音都开不起来
@@ -1282,6 +1286,7 @@ final class BeanStore {
         let queued = queue
         queue.removeAll()
         if let job { cancelPull(job.id) }
+        if let sid = startingPullID { upsertRecord(sid, state: .cancelled, reason: "cancelled") }
         for id in queued { upsertRecord(id, state: .cancelled, reason: "cancelled") }
         savePersistedTasks()
     }
@@ -1323,6 +1328,7 @@ final class BeanStore {
             startingPull = false
             return startNextPull()
         }
+        startingPullID = id
         let stored = record(for: id)
         taskGeneration &+= 1
         let generation = TransferGeneration(connection: connectionGeneration, task: taskGeneration)
@@ -1331,20 +1337,40 @@ final class BeanStore {
         pull = PullProgress(id: id, received: 0, expected: Int(rec.size))
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.startingPull = false }
+            defer {
+                self.startingPull = false
+                self.startingPullID = nil
+            }
+            func canProceed() -> Bool {
+                switch TransferStartGate.evaluate(
+                    hasActiveJob: self.job != nil,
+                    linkReady: self.link == .ready,
+                    encryptionReady: self.encryptionReady,
+                    wifiActive: self.wifi != nil,
+                    recordState: self.record(for: id)?.state
+                ) {
+                case .proceed:
+                    return true
+                case .markWaitingForDevice:
+                    if self.pull?.id == id { self.pull = nil }
+                    self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
+                    self.savePersistedTasks()
+                    return false
+                case .abort:
+                    if self.pull?.id == id { self.pull = nil }
+                    return false
+                }
+            }
+
             // 接收屏障：上一条管线已排队的包先处理完，再请求新文件。
             await self.lastPipeline?.drain()
-            guard self.job == nil, self.link == .ready, self.encryptionReady else {
-                self.upsertRecord(id, state: .queued, reason: "disconnected")
-                self.savePersistedTasks()
-                return
-            }
+            guard canProceed() else { return }
             // 上一条没有正常收完：让上一轮先彻底停下，再请求新文件。
             // 切片本身没有 fileID，这一步只能减少旧流混入；设备是否真的换流必须真机验证。
             if self.stopBeforeNextPull {
                 self.stopBeforeNextPull = false
                 try? await Task.sleep(for: .milliseconds(400))
-                guard self.job == nil, self.link == .ready, self.encryptionReady else { return }
+                guard canProceed() else { return }
             }
 
             // 读磁盘断点。只信任检查点里的连续范围；sidecar 和片段对不上就从 0 开始。
@@ -1353,6 +1379,7 @@ final class BeanStore {
             if self.transferStore.partialByteCount(deviceID: device, fileID: id) > 0 {
                 checkpoint = await self.transferStore.load(deviceID: device, fileID: id)
             }
+            guard canProceed() else { return }
             if let checkpoint, !checkpoint.data.isEmpty {
                 self.recoveryReason = self.recoveryReason ?? "checkpointResume"
                 self.addLog("从断点续传 \(id)：连续 \(checkpoint.checkpoint.contiguousSlices) 片，请求偏移 \(ResumeOverlap.requestUnits(contiguousSlices: checkpoint.checkpoint.contiguousSlices))（166 字节单元）")
@@ -1369,8 +1396,10 @@ final class BeanStore {
                 }
             }
 
+            let initialBytes = checkpoint?.data.count ?? 0
             let expected = checkpoint?.checkpoint.expectedBytes ?? (rec.size > 0 ? Int(rec.size) : nil)
             let durationMs = checkpoint?.checkpoint.durationMs ?? (rec.duration > 0 ? UInt32(rec.duration * 1000) : nil)
+            self.pull = PullProgress(id: id, received: initialBytes, expected: expected ?? Int(rec.size))
             let store = self.transferStore
             let pipeline = TransferReceivePipeline(
                 fileID: id,
@@ -1385,10 +1414,15 @@ final class BeanStore {
                 }
             )
             self.attachPipelineCallbacks(pipeline, id: id)
-            let job = PullJob(pipeline: pipeline,
-                              createdAt: stored?.createdAt ?? .now,
-                              queueIndex: stored?.queueIndex ?? 0,
-                              retryBudget: RetryBudget(consecutiveNoProgress: stored?.noProgressAttempts ?? 0))
+            let job = PullJob(
+                pipeline: pipeline,
+                createdAt: stored?.createdAt ?? .now,
+                queueIndex: stored?.queueIndex ?? 0,
+                progressBudget: TransferProgressBudget(
+                    baselineBytes: initialBytes,
+                    retryBudget: RetryBudget(consecutiveNoProgress: stored?.noProgressAttempts ?? 0)
+                )
+            )
             self.job = job
             self.lastPipeline = pipeline
             self.receiveSlot.activate(pipeline)
@@ -1411,9 +1445,7 @@ final class BeanStore {
         pipeline.onProgress = { [weak self, weak pipeline] progress in
             MainActor.assumeIsolated {
                 guard let self, let pipeline, var job = self.job, job.pipeline === pipeline else { return }
-                if progress.receivedBytes > job.lastReceivedBytes {
-                    job.lastReceivedBytes = progress.receivedBytes
-                    job.retryBudget.reset()
+                if job.progressBudget.observe(receivedBytes: progress.receivedBytes) {
                     self.job = job
                 }
                 self.pull = PullProgress(id: id, received: progress.receivedBytes,
