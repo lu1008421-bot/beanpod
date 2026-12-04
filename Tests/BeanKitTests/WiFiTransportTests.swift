@@ -452,7 +452,7 @@ struct WiFiTransportTests {
         #expect(beanStore.contains("preservingSourceErrors: Bool = false"))
 
         // 只在 accepted 分支写入标记。
-        let acceptedSliceRange = try #require(wifiSync.range(of: "case .accepted:\n                                        if slice.marked { state.marks.insert(slice.sequence) }"))
+        let acceptedSliceRange = try #require(wifiSync.range(of: "case .accepted:\n                                        if slice.marked { state.recordMark(slice.sequence) }"))
         #expect(!acceptedSliceRange.isEmpty)
 
         // sourceMissing / sourceChanged 不被自动恢复重启。

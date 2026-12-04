@@ -27,6 +27,11 @@ private func slicePacket(sequence: UInt32, fill: UInt8) -> Packet {
     return Packet(raw: reply(0x1A, 0x08, payload))
 }
 
+private func markedSlicePacket(sequence: UInt32, fill: UInt8, marked: Bool) -> Packet {
+    let payload = le32(sequence) + [marked ? 1 : 0] + [UInt8](repeating: fill, count: Slice.dataSize) + [0]
+    return Packet(raw: reply(0x1A, 0x08, payload))
+}
+
 private func feed(_ t: inout FileTransfer, _ packet: Packet,
                   generation g: TransferGeneration = gen) -> [SliceAcceptance] {
     Slice.parse(packet).map {
@@ -278,6 +283,95 @@ private func checkpoint(_ store: TransferStore, _ transfer: FileTransfer, from s
     #expect(resumePoints.map(\.offsetUnits) == [7 * 166, 47 * 166])
 }
 
+@Test func marksSurviveBLEWiFiHandoffAndWiFiReconnect() async throws {
+    let (store, root) = try makeStore()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let total = 100
+    let fileID: UInt32 = 66
+    let expectedBytes = total * Slice.dataSize
+    let fill: (Int) -> UInt8 = { UInt8(($0 * 7 + 3) % 251) }
+
+    // 蓝牙先收到 40%：1 和 20 两处是用户点的重点标记，随连续范围一起提交。
+    var ble = FileTransfer(fileID: fileID, expectedBytes: expectedBytes, generation: gen)
+    ble.beginAttempt(gen)
+    _ = ble.acceptHead(head(headPacket(fileID: fileID, sizeUnits: UInt32(total * 166))),
+                       statusCode: 0, keyAvailable: true, generation: gen)
+    for s in 0..<40 {
+        _ = feed(&ble, markedSlicePacket(sequence: UInt32(s), fill: fill(s), marked: s == 1 || s == 20))
+    }
+    _ = try await store.writeCheckpoint(CheckpointUpdate(
+        deviceID: "device-abc", fileID: fileID, expectedBytes: expectedBytes,
+        expectedSlices: UInt32(total), durationMs: UInt32(total * 20), createdAt: .now,
+        startOffset: 0, contiguousSlices: 40,
+        newBytes: Data(ble.coverage.contiguousData), marks: [1, 20]
+    ))
+
+    let bleCheckpoint = try #require(await store.load(deviceID: "device-abc", fileID: fileID))
+    #expect(bleCheckpoint.checkpoint.committedMarks == [1, 20])
+
+    // 切到 Wi‑Fi：新通道必须从同一个检查点恢复标记，而不是从空集开始。
+    let wifi = WiFiFileState(fileID: fileID, expectedBytes: expectedBytes, stored: bleCheckpoint)
+    #expect(wifi.marks == [1, 20])
+    _ = wifi.acceptHead(head(headPacket(fileID: fileID, sizeUnits: UInt32(total * 166))),
+                        statusCode: 0, keyAvailable: true)
+    for s in ResumeOverlap.firstSequence(contiguousSlices: 40)..<70 {
+        let acceptance = wifi.acceptSlice(sequence: s,
+                                          decrypted: [UInt8](repeating: fill(Int(s)), count: Slice.dataSize))
+        if case .accepted = acceptance, s == 65 { wifi.recordMark(s) }
+    }
+    let wifiPersisted = await wifi.persist(store: store, deviceID: "device-abc",
+                                           durationMs: UInt32(total * 20), createdAt: .now)
+    #expect(wifiPersisted)
+    #expect(wifi.marks == [1, 20, 65])
+
+    // Wi‑Fi 中途断线再连：第二次建状态仍要恢复早/中标记，再补到 100%。
+    let wifiCheckpoint = try #require(await store.load(deviceID: "device-abc", fileID: fileID))
+    #expect(wifiCheckpoint.checkpoint.committedMarks == [1, 20, 65])
+    let resumed = WiFiFileState(fileID: fileID, expectedBytes: expectedBytes, stored: wifiCheckpoint)
+    #expect(resumed.marks == [1, 20, 65])
+    _ = resumed.acceptHead(head(headPacket(fileID: fileID, sizeUnits: UInt32(total * 166))),
+                           statusCode: 0, keyAvailable: true)
+    for s in ResumeOverlap.firstSequence(contiguousSlices: 70)..<UInt32(total) {
+        let acceptance = resumed.acceptSlice(sequence: s,
+                                             decrypted: [UInt8](repeating: fill(Int(s)), count: Slice.dataSize))
+        if case .accepted = acceptance, s == 96 { resumed.recordMark(s) }
+    }
+    _ = resumed.acceptEnd(fileID: fileID, durationMs: UInt32(total * 20))
+    #expect(resumed.marks == [1, 20, 65, 96])
+    #expect(resumed.readiness == .ready(slices: UInt32(total)))
+    let resumedPersisted = await resumed.persist(store: store, deviceID: "device-abc",
+                                                 durationMs: UInt32(total * 20), createdAt: .now)
+    #expect(resumedPersisted)
+    let final = try #require(await store.load(deviceID: "device-abc", fileID: fileID))
+    #expect(final.checkpoint.committedMarks == [1, 20, 65, 96])
+}
+
+@Test func legacyCheckpointWithoutMarksStillResumes() async throws {
+    let (store, root) = try makeStore()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let fileID: UInt32 = 67
+    var t = FileTransfer(fileID: fileID, expectedBytes: 10 * Slice.dataSize, generation: gen)
+    t.beginAttempt(gen)
+    _ = t.acceptHead(head(headPacket(fileID: fileID, sizeUnits: UInt32(10 * 166))),
+                     statusCode: 0, keyAvailable: true, generation: gen)
+    for s in 0..<5 { _ = feed(&t, slicePacket(sequence: UInt32(s), fill: UInt8(s))) }
+    _ = try await checkpoint(store, t, from: 0)
+
+    // 模拟旧版 sidecar：没有 marks 字段。解码不能失败，恢复标记为空。
+    let url = store.checkpointURL(deviceID: "device-abc", fileID: fileID)
+    let data = try Data(contentsOf: url)
+    var object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    object.removeValue(forKey: "marks")
+    try JSONSerialization.data(withJSONObject: object).write(to: url)
+
+    let loaded = try #require(await store.load(deviceID: "device-abc", fileID: fileID))
+    #expect(loaded.checkpoint.marks == nil)
+    #expect(loaded.checkpoint.committedMarks.isEmpty)
+    #expect(loaded.checkpoint.contiguousSlices == 5)
+}
+
 @Test func deviceUsingRelativeSequenceAfterResumeIsDetectedAsConflict() throws {
     let persisted = (0..<10).map { [UInt8](repeating: UInt8($0 + 1), count: Slice.dataSize) }.flatMap { $0 }
     var t = FileTransfer(fileID: 31, expectedBytes: 20 * Slice.dataSize, generation: gen, resumingFrom: persisted)
@@ -501,7 +595,8 @@ private func opusDonePacket(fileID: UInt32, durationMs: UInt32) -> Packet {
     let expectedBytes = frames.count * Slice.dataSize
     let durationMs = totalSlices * 20
     let fileID: UInt32 = 808
-    let markedSequences: Set<UInt32> = [totalSlices - 5, totalSlices - 2]
+    // 标在早/中/晚三段：断线前的标记必须从检查点恢复，不能只靠尾段重发。
+    let markedSequences: Set<UInt32> = [1, totalSlices / 2, totalSlices - 5, totalSlices - 2]
     let fileKey = [UInt8](repeating: 0x3A, count: 32)
     let fileNonce = [UInt8](repeating: 0x71, count: 16)
 
@@ -551,7 +646,8 @@ private func opusDonePacket(fileID: UInt32, durationMs: UInt32) -> Packet {
             resumingFrom: persisted,
             decryptorFactory: FileKeyFactory(sessionKey: sessionKey),
             context: TransferReceiveContext(deviceID: "dev-opus", durationMs: durationMs, createdAt: created),
-            checkpointWriter: { try store.writeCheckpointSynchronously($0) }
+            checkpointWriter: { try store.writeCheckpointSynchronously($0) },
+            resumingMarks: loaded?.checkpoint.committedMarks ?? []
         )
         pipeline.start()
         pipeline.ingest(opusHeadPacket(fileID: fileID, slices: totalSlices,
@@ -571,12 +667,16 @@ private func opusDonePacket(fileID: UInt32, durationMs: UInt32) -> Packet {
         }
         let after = try #require(await store.load(deviceID: "dev-opus", fileID: fileID))
         #expect(after.checkpoint.contiguousSlices == cut)
+        #expect(after.checkpoint.committedMarks == markedSequences.filter { $0 < cut })
     }
 
     // 90% → 100% 最终段：从最后一次检查点恢复并送入重叠片 + 剩余片 + 结束帧。
     let finalLoaded = try #require(await store.load(deviceID: "dev-opus", fileID: fileID))
     let finalStart = finalLoaded.checkpoint.contiguousSlices
     #expect(finalStart == cuts.last)
+    // 断线前写入的早/中标记必须还在检查点里。
+    #expect(finalLoaded.checkpoint.committedMarks.contains(1))
+    #expect(finalLoaded.checkpoint.committedMarks.contains(totalSlices / 2))
     let finalSessionKey = [UInt8](repeating: 0x99, count: 32)
     let finalSessionNonce = [UInt8](repeating: 0xAA, count: 16)
     let finalPipeline = TransferReceivePipeline(
@@ -585,7 +685,8 @@ private func opusDonePacket(fileID: UInt32, durationMs: UInt32) -> Packet {
         resumingFrom: [UInt8](finalLoaded.data),
         decryptorFactory: FileKeyFactory(sessionKey: finalSessionKey),
         context: TransferReceiveContext(deviceID: "dev-opus", durationMs: durationMs, createdAt: created),
-        checkpointWriter: { try store.writeCheckpointSynchronously($0) }
+        checkpointWriter: { try store.writeCheckpointSynchronously($0) },
+        resumingMarks: finalLoaded.checkpoint.committedMarks
     )
     finalPipeline.start()
     let resumedCompletion: TransferReceiveCompletion = await withCheckedContinuation { continuation in

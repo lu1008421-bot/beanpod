@@ -136,7 +136,8 @@ struct TransferRetryTests {
         #expect(text.contains("TransferRetryPolicy.afterStall"))
         #expect(text.contains("TransferRetryPolicy.afterFailure"))
         #expect(text.contains("TransferProgressBudget"))
-        #expect(text.contains("TransferStartGate.evaluate"))
+        #expect(text.contains("TransferStartSequence.awaitStart"))
+        #expect(text.contains("TransferQueueAdvance.canAdvance"))
         // 完成后释放上一条管线的缓冲
         #expect(text.contains("self.lastPipeline = nil"))
     }

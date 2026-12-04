@@ -94,6 +94,9 @@ public struct TransferCheckpoint: Codable, Equatable, Sendable {
     public var writeMillis: Double
     /// 每次成功提交加一，用来判断 current/prev 的先后。
     public var generation: UInt64
+    /// 与连续范围一起提交的重点标记（片序号）。旧版检查点写盘时没有这个字段，
+    /// 解码为 nil；此时只能从后续重发的重叠片重新收集，不能凭空恢复。
+    public var marks: [UInt32]?
 
     public init(
         deviceID: String,
@@ -107,7 +110,8 @@ public struct TransferCheckpoint: Codable, Equatable, Sendable {
         contiguousSlices: UInt32,
         contiguousBytes: Int,
         writeMillis: Double,
-        generation: UInt64
+        generation: UInt64,
+        marks: [UInt32] = []
     ) {
         self.deviceID = deviceID
         self.fileID = fileID
@@ -121,6 +125,7 @@ public struct TransferCheckpoint: Codable, Equatable, Sendable {
         self.contiguousBytes = contiguousBytes
         self.writeMillis = writeMillis
         self.generation = generation
+        self.marks = marks
     }
 }
 
@@ -149,6 +154,8 @@ public struct CheckpointUpdate: Sendable {
     public let startOffset: Int
     public let contiguousSlices: UInt32
     public let newBytes: Data
+    /// 落在本次连续范围里的重点标记，和片段一起提交，恢复时才能不依赖重发。
+    public let marks: [UInt32]
 
     public init(
         deviceID: String,
@@ -159,7 +166,8 @@ public struct CheckpointUpdate: Sendable {
         createdAt: Date,
         startOffset: Int,
         contiguousSlices: UInt32,
-        newBytes: Data
+        newBytes: Data,
+        marks: [UInt32] = []
     ) {
         self.deviceID = deviceID
         self.fileID = fileID
@@ -170,6 +178,7 @@ public struct CheckpointUpdate: Sendable {
         self.startOffset = startOffset
         self.contiguousSlices = contiguousSlices
         self.newBytes = newBytes
+        self.marks = marks
     }
 }
 
@@ -333,6 +342,8 @@ public final class TransferStore: @unchecked Sendable {
         }
         let contiguousBytes = update.startOffset + update.newBytes.count
         let previousCheckpoint: TransferCheckpoint? = readJSON(at: current)
+        // 只保存落在已提交连续范围内的标记；超出范围的片还没落盘，不能当恢复数据。
+        let committedMarks = Array(Set(update.marks.filter { $0 < update.contiguousSlices })).sorted()
         let checkpoint = TransferCheckpoint(
             deviceID: update.deviceID,
             fileID: update.fileID,
@@ -344,7 +355,8 @@ public final class TransferStore: @unchecked Sendable {
             contiguousSlices: update.contiguousSlices,
             contiguousBytes: contiguousBytes,
             writeMillis: 0,
-            generation: (previousCheckpoint?.generation ?? 0) &+ 1
+            generation: (previousCheckpoint?.generation ?? 0) &+ 1,
+            marks: committedMarks
         )
         var finalized = checkpoint
         // 计时到写 sidecar 之前：包含片段追加与 fsync（本次最常见的开销），
@@ -440,5 +452,11 @@ public extension TransferCheckpoint {
         contiguousBytes >= 0
             && contiguousBytes % Slice.dataSize == 0
             && UInt32(contiguousBytes / Slice.dataSize) == contiguousSlices
+    }
+
+    /// 只认已提交连续范围里的标记。旧版检查点没有 marks 时为 nil，等价于没有可恢复标记。
+    var committedMarks: Set<UInt32> {
+        guard let marks else { return [] }
+        return Set(marks.filter { $0 < contiguousSlices })
     }
 }

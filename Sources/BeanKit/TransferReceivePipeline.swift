@@ -90,6 +90,7 @@ public final class TransferReceivePipeline: @unchecked Sendable {
     private var decryptor: FileDecryptor?
     private var persistedBytes: Int
     private var marks: Set<UInt32> = []
+    private var persistedMarks: Set<UInt32> = []
     private var metrics = TransferReceiveMetrics()
     private var firstSliceAt: Date?
     private var lastCheckpointAt = Date.distantPast
@@ -116,7 +117,8 @@ public final class TransferReceivePipeline: @unchecked Sendable {
         decryptorFactory: FileKeyFactory?,
         context: TransferReceiveContext,
         checkpointWriter: CheckpointWriter?,
-        requestedAt: Date = .now
+        requestedAt: Date = .now,
+        resumingMarks: Set<UInt32> = []
     ) {
         self.fileID = fileID
         self.requestedAt = requestedAt
@@ -127,6 +129,10 @@ public final class TransferReceivePipeline: @unchecked Sendable {
         self.persistedBytes = persisted?.count ?? 0
         self.transfer = FileTransfer(fileID: fileID, expectedBytes: expectedBytes,
                                      generation: generation, resumingFrom: persisted)
+        // 检查点里的标记只覆盖已落盘的连续片；超出的序号不能当作已恢复。
+        let persistedSlices = UInt32(self.persistedBytes / Slice.dataSize)
+        self.marks = resumingMarks.filter { $0 < persistedSlices }
+        self.persistedMarks = self.marks
         self.queue = DispatchQueue(label: "com.beanpod.transfer.receive.\(fileID)", qos: .userInitiated)
         self.metrics.expectedBytes = expectedBytes
     }
@@ -420,7 +426,13 @@ public final class TransferReceivePipeline: @unchecked Sendable {
         let now = Date.now
         if !force, now.timeIntervalSince(lastCheckpointAt) < 1 { return }
         let contiguous = transfer.coverage.contiguousData
-        guard !contiguous.isEmpty, contiguous.count > persistedBytes else { return }
+        let contiguousSlices = transfer.coverage.contiguousCount
+        // 标记和连续范围必须一起提交。已经提交过的片再收到标记时没有新字节，
+        // 也要单独写一次 sidecar，否则恢复后这条标记会丢。
+        let committedMarks = marks.filter { $0 < contiguousSlices }
+        let hasNewBytes = contiguous.count > persistedBytes
+        guard (!contiguous.isEmpty && hasNewBytes) || committedMarks != persistedMarks else { return }
+        let newBytes = hasNewBytes ? Data(contiguous[persistedBytes...]) : Data()
         let update = CheckpointUpdate(
             deviceID: context.deviceID,
             fileID: fileID,
@@ -429,12 +441,14 @@ public final class TransferReceivePipeline: @unchecked Sendable {
             durationMs: context.durationMs,
             createdAt: context.createdAt,
             startOffset: persistedBytes,
-            contiguousSlices: transfer.coverage.contiguousCount,
-            newBytes: Data(contiguous[persistedBytes...])
+            contiguousSlices: contiguousSlices,
+            newBytes: newBytes,
+            marks: committedMarks.sorted()
         )
         do {
             let checkpoint = try checkpointWriter(update)
             persistedBytes = contiguous.count
+            persistedMarks = committedMarks
             metrics.checkpointWriteMillis += checkpoint.writeMillis
             metrics.checkpointCount += 1
             lastCheckpointAt = now

@@ -1288,6 +1288,8 @@ final class BeanStore {
         queue.removeAll { $0 == id }
         upsertRecord(id, state: .pausedByUser, reason: "userPaused")
         savePersistedTasks()
+        // 正在异步启动/排队的这一条被暂停后，后面的任务不能一直等人来推。
+        advanceQueueAfterStartAttempt()
     }
 
     func cancelDownloads() {
@@ -1322,32 +1324,12 @@ final class BeanStore {
         removeRecord(id)
         savePersistedTasks()
         addLog("已放弃下载并清理临时片段：\(id)")
-        pumpProcessingIfIdle()
-    }
-
-    private func canProceedStartingPull(_ id: UInt32) -> Bool {
-        switch TransferStartGate.evaluate(
-            hasActiveJob: job != nil,
-            linkReady: link == .ready,
-            encryptionReady: encryptionReady,
-            wifiActive: wifi != nil,
-            recordState: record(for: id)?.state
-        ) {
-        case .proceed:
-            return true
-        case .markWaitingForDevice:
-            if pull?.id == id { pull = nil }
-            upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
-            savePersistedTasks()
-            return false
-        case .abort:
-            if pull?.id == id { pull = nil }
-            return false
-        }
+        advanceQueueAfterStartAttempt()
     }
 
     private func startNextPull() {
-        guard job == nil, !startingPull, link == .ready, encryptionReady, !queue.isEmpty else {
+        guard job == nil, !startingPull, link == .ready, encryptionReady, wifi == nil,
+              !queue.isEmpty else {
             pumpProcessingIfIdle()
             return
         }
@@ -1366,29 +1348,43 @@ final class BeanStore {
         pull = PullProgress(id: id, received: 0, expected: Int(rec.size))
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                self.startingPull = false
-                self.startingPullID = nil
-            }
+            // 排空/等屏障/读检查点这三处挂起期间，用户可能暂停或取消这条任务、断线、切 Wi‑Fi。
+            // 每次恢复执行前都由统一的启动顺序重新校验门禁；被中止后清理启动标记并推进队列。
+            let outcome = await TransferStartSequence.awaitStart(
+                id: id,
+                environment: { [weak self] in
+                    self?.startEnvironment(recordStateFor: id)
+                        ?? TransferStartEnvironment(hasActiveJob: true, linkReady: false,
+                                                    encryptionReady: false, wifiActive: true,
+                                                    recordState: nil)
+                },
+                drain: { [weak self] in await self?.lastPipeline?.drain() },
+                stopBarrierPending: { [weak self] in self?.stopBeforeNextPull ?? false },
+                consumeStopBarrier: { [weak self] in self?.stopBeforeNextPull = false },
+                stopBarrierWait: { try? await Task.sleep(for: .milliseconds(400)) },
+                loadCheckpoint: { [weak self] in
+                    guard let self else { return nil }
+                    let device = self.deviceIdentity
+                    guard self.transferStore.partialByteCount(deviceID: device, fileID: id) > 0 else { return nil }
+                    return await self.transferStore.load(deviceID: device, fileID: id)
+                }
+            )
+            self.finishStartingPull(id: id)
 
-            // 接收屏障：上一条管线已排队的包先处理完，再请求新文件。
-            await self.lastPipeline?.drain()
-            guard self.canProceedStartingPull(id) else { return }
-            // 上一条没有正常收完：让上一轮先彻底停下，再请求新文件。
-            // 切片本身没有 fileID，这一步只能减少旧流混入；设备是否真的换流必须真机验证。
-            if self.stopBeforeNextPull {
-                self.stopBeforeNextPull = false
-                try? await Task.sleep(for: .milliseconds(400))
-                guard self.canProceedStartingPull(id) else { return }
-            }
-
-            // 读磁盘断点。只信任检查点里的连续范围；sidecar 和片段对不上就从 0 开始。
-            let device = self.deviceIdentity
             var checkpoint: StoredTransfer?
-            if self.transferStore.partialByteCount(deviceID: device, fileID: id) > 0 {
-                checkpoint = await self.transferStore.load(deviceID: device, fileID: id)
+            switch outcome {
+            case .aborted:
+                self.advanceQueueAfterStartAttempt()
+                return
+            case .waitingForDevice:
+                self.upsertRecord(id, state: .waitingForDevice, reason: "disconnected")
+                self.savePersistedTasks()
+                self.advanceQueueAfterStartAttempt()
+                return
+            case .ready(let readyCheckpoint):
+                checkpoint = readyCheckpoint
             }
-            guard self.canProceedStartingPull(id) else { return }
+            let device = self.deviceIdentity
             if let checkpoint, !checkpoint.data.isEmpty {
                 self.recoveryReason = self.recoveryReason ?? "checkpointResume"
                 self.addLog("从断点续传 \(id)：连续 \(checkpoint.checkpoint.contiguousSlices) 片，请求偏移 \(ResumeOverlap.requestUnits(contiguousSlices: checkpoint.checkpoint.contiguousSlices))（166 字节单元）")
@@ -1420,7 +1416,8 @@ final class BeanStore {
                                                createdAt: stored?.createdAt ?? .now),
                 checkpointWriter: { update in
                     try store.writeCheckpointSynchronously(update)
-                }
+                },
+                resumingMarks: checkpoint.map { $0.checkpoint.committedMarks } ?? []
             )
             self.attachPipelineCallbacks(pipeline, id: id)
             let job = PullJob(
@@ -1440,6 +1437,33 @@ final class BeanStore {
             let offsetUnits = checkpoint.map { ResumeOverlap.requestUnits(contiguousSlices: $0.checkpoint.contiguousSlices) } ?? 0
             self.ble.send(Command.pullFile(id, offset: offsetUnits))
         }
+    }
+
+    /// 启动尝试结束后必须清掉门禁，否则下一条会被 `startingPull` 永久挡住。
+    private func finishStartingPull(id: UInt32) {
+        startingPull = false
+        startingPullID = nil
+        if pull?.id == id { pull = nil }
+    }
+
+    /// 启动被取消/暂停/断线中止后，若仍允许蓝牙下载且有后续任务，自动调度下一条。
+    /// 取消全部（队列已清空）、断线（链路未就绪）和切 Wi‑Fi（wifiActive）都会被这个判断挡住。
+    private func advanceQueueAfterStartAttempt() {
+        guard TransferQueueAdvance.canAdvance(
+            queueEmpty: queue.isEmpty,
+            environment: startEnvironment(recordStateFor: nil)
+        ) else {
+            pumpProcessingIfIdle()
+            return
+        }
+        startNextPull()
+    }
+
+    private func startEnvironment(recordStateFor id: UInt32?) -> TransferStartEnvironment {
+        let recordState: TransferTaskState? = if let id { record(for: id)?.state } else { nil }
+        return TransferStartEnvironment(hasActiveJob: job != nil, linkReady: link == .ready,
+                                        encryptionReady: encryptionReady, wifiActive: wifi != nil,
+                                        recordState: recordState)
     }
 
     private func attachPipelineCallbacks(_ pipeline: TransferReceivePipeline, id: UInt32) {
@@ -1736,7 +1760,7 @@ final class BeanStore {
         addLog("暂停时已保留 \(recoveredBytes) 字节断点，连续 \(progress.contiguousSlices) 片")
         if case .userPaused = reason {
             addLog("用户暂停下载 \(id)：保留断点 \(progress.contiguousSlices) 片")
-            pumpProcessingIfIdle()
+            advanceQueueAfterStartAttempt()
             return
         }
         if requeue {
@@ -1754,7 +1778,7 @@ final class BeanStore {
                                       isMaterial: rec?.isMaterial ?? false))
         problem = Problem(title: String(localized: "这条录音没下载下来"), detail: detail, action: .download(id))
         addLog("下载暂停（可恢复）：\(detail)")
-        pumpProcessingIfIdle()
+        advanceQueueAfterStartAttempt()
     }
 
     /// 主动取消：保留设备上的录音和片段，不自动回连重启。

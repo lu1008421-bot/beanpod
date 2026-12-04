@@ -422,8 +422,7 @@ extension BeanStore {
                                     break receive
                                 }
                                 let dec = session.fileDecryptor(head: head)
-                                switch state.transfer.acceptHead(head, statusCode: code, keyAvailable: dec != nil,
-                                                                generation: state.transfer.generation) {
+                                switch state.acceptHead(head, statusCode: code, keyAvailable: dec != nil) {
                                 case .accepted:
                                     decryptor = dec
                                     headSeen = true
@@ -441,10 +440,9 @@ extension BeanStore {
                                     let decryptStart = DispatchTime.now().uptimeNanoseconds
                                     let plain = decryptor?.decrypt(slice.data, sequence: slice.sequence) ?? slice.data
                                     state.decryptMillis += Double(DispatchTime.now().uptimeNanoseconds - decryptStart) / 1_000_000
-                                    switch state.transfer.acceptSlice(sequence: slice.sequence, decrypted: plain,
-                                                                      generation: state.transfer.generation) {
+                                    switch state.acceptSlice(sequence: slice.sequence, decrypted: plain) {
                                     case .accepted:
-                                        if slice.marked { state.marks.insert(slice.sequence) }
+                                        if slice.marked { state.recordMark(slice.sequence) }
                                         if state.firstSliceAt == nil { state.firstSliceAt = .now }
                                     case .conflict:
                                         if state.transfer.coverage.conflictCount > beforeConflicts {
@@ -488,8 +486,7 @@ extension BeanStore {
                                         break receive
                                     }
                                 }
-                                switch state.transfer.acceptEnd(fileID: doneID, durationMs: endDuration,
-                                                                generation: state.transfer.generation) {
+                                switch state.acceptEnd(fileID: doneID, durationMs: endDuration) {
                                 case .matched:
                                     if case .ready = state.transfer.readiness {
                                         done = true
@@ -574,7 +571,9 @@ extension BeanStore {
             } else {
                 failure = String(localized: "录音保存失败，断点已保留")
             }
-            addLog(state.diagnostics(id: id, deviceIDHash: device, decodeMillis: decodeMillis,
+            addLog(state.diagnostics(id: id, deviceIDHash: device,
+                                     build: BeanStore.buildLabel, sessionID: BeanStore.sessionID,
+                                     decodeMillis: decodeMillis,
                                      totalMillis: Date.now.timeIntervalSince(t0) * 1000,
                                      recovery: recovery, outcome: saved.ok ? "completed" : "saveFailed").logLine())
             pull = nil
@@ -671,81 +670,6 @@ extension BeanStore {
     nonisolated static func reachable(_ router: String) async -> Bool {
         guard !router.isEmpty else { return false }
         return await run("/sbin/ping", ["-c", "1", "-W", "1000", router], timeout: 4).0 == 0
-    }
-}
-
-// MARK: - 单文件状态
-
-private final class WiFiFileState {
-    var transfer: FileTransfer
-    var persistedBytes: Int
-    var marks: Set<UInt32> = []
-    var decryptMillis = 0.0
-    var checkpointMillis = 0.0
-    var lastPersistAt = Date.distantPast
-    var firstSliceAt: Date?
-    let startedAt = Date.now
-
-    init(fileID: UInt32, expectedBytes: Int?, stored: StoredTransfer?) {
-        let generation = TransferGeneration(connection: 0, task: fileID)
-        transfer = FileTransfer(fileID: fileID, expectedBytes: stored?.checkpoint.expectedBytes ?? expectedBytes,
-                                generation: generation,
-                                resumingFrom: stored.map { [UInt8]($0.data) })
-        persistedBytes = stored?.data.count ?? 0
-    }
-
-    func persist(store: TransferStore, deviceID: String, durationMs: UInt32?,
-                 createdAt: Date) async -> Bool {
-        let contiguous = transfer.coverage.contiguousData
-        guard contiguous.count > persistedBytes else { return true }
-        let update = CheckpointUpdate(
-            deviceID: deviceID, fileID: transfer.fileID,
-            expectedBytes: transfer.expectedBytes, expectedSlices: transfer.expectedSlices,
-            durationMs: durationMs, createdAt: createdAt,
-            startOffset: persistedBytes,
-            contiguousSlices: transfer.coverage.contiguousCount,
-            newBytes: Data(contiguous[persistedBytes...])
-        )
-        do {
-            let checkpoint = try await store.writeCheckpoint(update)
-            persistedBytes = contiguous.count
-            checkpointMillis += checkpoint.writeMillis
-            lastPersistAt = .now
-            return true
-        } catch {
-            lastPersistAt = .now
-            return false
-        }
-    }
-
-    func diagnostics(id: UInt32, deviceIDHash: String, decodeMillis: Double,
-                     totalMillis: Double, recovery: String, outcome: String) -> TransferDiagnostics {
-        let missing = transfer.expectedSlices.map { $0 > transfer.coverage.contiguousCount ? Int($0 - transfer.coverage.contiguousCount) : 0 } ?? 0
-        let receiveMillis = max(0, Date.now.timeIntervalSince(startedAt) * 1000)
-        let rate = receiveMillis > 0 ? Double(transfer.progressBytes) / (receiveMillis / 1000) : 0
-        return TransferDiagnostics(
-            build: BeanStore.buildLabel, sessionID: BeanStore.sessionID,
-            deviceIDHash: deviceIDHash, fileID: id,
-            expectedBytes: transfer.expectedBytes,
-            uniqueAudioBytes: transfer.progressBytes,
-            duplicateSlices: transfer.coverage.duplicateCount,
-            missingSlices: missing,
-            conflictSlices: transfer.coverage.conflictCount,
-            rejectedSlices: transfer.coverage.rejectedCount,
-            firstPacketWaitMillis: firstSliceAt.map { max(0, $0.timeIntervalSince(startedAt) * 1000) },
-            notificationBytesPerSecondPeak: 0,
-            notificationBytesPerSecondAverage: 0,
-            uniqueAudioBytesPerSecond: rate,
-            queueLatencyAverageMillis: 0,
-            queueLatencyMaximumMillis: 0,
-            decryptMillis: decryptMillis,
-            checkpointWriteMillis: checkpointMillis,
-            containerDecodeMillis: decodeMillis,
-            totalDownloadMillis: totalMillis,
-            recoveryReason: recovery,
-            outcome: outcome,
-            channel: "Wi‑Fi"
-        )
     }
 }
 
