@@ -145,6 +145,10 @@ struct TransferRetryTests {
         #expect(text.contains("prepareTransferSessionReset("))
         #expect(text.contains("beginTransferSessionReconnect()"))
         #expect(text.contains("let metrics = await pipeline.currentMetrics()"))
+        // -data-dir 必须在运行期解析，录音库不能提前固化到正式目录
+        #expect(text.contains("nonisolated static var dataDir: URL?"))
+        #expect(text.contains("lazy var folder: URL"))
+        #expect(text.contains("dataRoot.appendingPathComponent(\"Recordings\""))
         // 完成后释放上一条管线的缓冲
         #expect(text.contains("self.lastPipeline = nil"))
     }

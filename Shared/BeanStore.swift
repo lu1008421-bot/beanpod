@@ -452,7 +452,7 @@ final class BeanStore {
     /// 测试与自动化验收完全写入该目录（Recordings/、People/ 等都在其下），不碰正式库。优先级高于 `-demo`。
     /// QA 启动请用 `--args -demo -data-dir <独立测试目录>`：`-demo` 关蓝牙/MCP/飞书，`-data-dir` 指到临时库，二者缺一不可
     /// （只传 `-data-dir` 会照常连录音豆、列出设备录音；只传 `-demo` 会读固定的示例库）。
-    nonisolated static let dataDir: URL? = {
+    nonisolated static var dataDir: URL? {
         let args = CommandLine.arguments
         let argument = args.firstIndex(of: "-data-dir").flatMap { args.dropFirst($0 + 1).first }
         let path = argument ?? ProcessInfo.processInfo.environment["BEANPOD_DATA_DIR"]
@@ -469,16 +469,13 @@ final class BeanStore {
             }
         }
         return support.appendingPathComponent("BeanPod QA", isDirectory: true)
-    }()
+    }
 
-    let folder: URL = {
-        let dir: URL
-        if let dataDir = BeanStore.dataDir {
-            dir = dataDir.appendingPathComponent("Recordings", isDirectory: true)
-        } else {
-            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            dir = base.appendingPathComponent(BeanStore.demo ? "BeanPod/Demo/Recordings" : "BeanPod/Recordings", isDirectory: true)
-        }
+    /// 延迟到首次读取录音库时再解析路径：`-data-dir` 的隔离目录必须在
+    /// `BeanStore` 的存储属性初始化之后仍然生效，不能退回正式库。
+    @ObservationIgnored
+    lazy var folder: URL = {
+        let dir = dataRoot.appendingPathComponent("Recordings", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
