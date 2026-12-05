@@ -1312,9 +1312,11 @@ final class BeanStore {
                 guard let self, let current = self.job, current.id == id,
                       current.pipeline === pipeline, self.savingTransferID != id else { return }
                 let snapshot = await pipeline.snapshot()
+                let metrics = await pipeline.currentMetrics()
                 guard let current = self.job, current.id == id,
                       current.pipeline === pipeline, self.savingTransferID != id else { return }
-                self.pausePull(id, .userPaused, snapshot: snapshot, recoveredBytes: snapshot.receivedBytes)
+                self.pausePull(id, .userPaused, snapshot: snapshot,
+                               recoveredBytes: snapshot.receivedBytes, metrics: metrics)
             }
             return
         }

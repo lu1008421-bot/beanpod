@@ -144,8 +144,19 @@ struct TransferRetryTests {
         #expect(text.contains("TransferQueueAdvance.canAdvance"))
         #expect(text.contains("prepareTransferSessionReset("))
         #expect(text.contains("beginTransferSessionReconnect()"))
+        #expect(text.contains("let metrics = await pipeline.currentMetrics()"))
         // 完成后释放上一条管线的缓冲
         #expect(text.contains("self.lastPipeline = nil"))
+    }
+
+    @Test("Wi‑Fi 快传声明本地网络用途")
+    func wifiSyncDeclaresLocalNetworkUsage() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for path in ["App/Info.plist", "Mobile/Info.plist"] {
+            let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            #expect(text.contains("<key>NSLocalNetworkUsageDescription</key>"))
+        }
     }
 }
 
