@@ -387,6 +387,9 @@ nonisolated final class BLEClient: NSObject, @unchecked Sendable, @preconcurrenc
         let byMark = mfg.count >= 14 && String(decoding: mfg[8..<14], as: UTF8.self).lowercased() == "soundc"
         let byName = name.lowercased().contains("soundcore")
         let isBean = byService || byMark || byName
+        if BeanPodPaths.isQA {
+            emitLog("QA 蓝牙广播：录音豆=\(isBean) 服务=\(byService) 厂商标记=\(byMark) 名称=\(byName) RSSI=\(RSSI)")
+        }
         guard isBean || !name.isEmpty else { return }
 
         var device = FoundDevice(id: peripheral.identifier, name: name, rssi: RSSI.intValue, mac: nil, bound: false, isBean: isBean)
