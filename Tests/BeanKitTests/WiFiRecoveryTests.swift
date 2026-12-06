@@ -94,6 +94,37 @@ struct WiFiRecoveryTests {
             before: before,
             after: WiFiNetworkIdentity(interface: "en0", ssid: "Home", router: "192.168.1.254"),
             gatewayReachable: true))
+        #expect(!WiFiIdentityPolicy.isSameNetwork(
+            before: WiFiNetworkIdentity(interface: "en0", ssid: "<redacted>", router: "192.168.3.1"),
+            after: WiFiNetworkIdentity(interface: "en0", ssid: "<redacted>", router: "192.168.3.1"),
+            gatewayReachable: true))
+        #expect(WiFiIdentityPolicy.sanitizedSSID(" Home 5G ") == "Home 5G")
+        #expect(WiFiIdentityPolicy.sanitizedSSID("<REDACTED>") == nil)
+        #expect(WiFiIdentityPolicy.sanitizedSSID("You are not associated with an AirPort network") == nil)
+        #expect(WiFiIdentityPolicy.sanitizedSSID("未关联") == nil)
+    }
+
+    @Test("系统报告回退只读取指定接口的当前 Wi‑Fi")
+    func systemProfilerSSIDParser() {
+        let output = """
+        Wi-Fi:
+              Interfaces:
+                en0:
+                  Status: Connected
+                  Current Network Information:
+                    Home 5G:
+                      PHY Mode: 802.11ax
+                  Other Local Wi-Fi Networks:
+                    Neighbor:
+                      PHY Mode: 802.11ax
+                en1:
+                  Current Network Information:
+                    Wrong Network:
+                      PHY Mode: 802.11ax
+        """
+        #expect(WiFiSSIDParser.systemProfiler(output, interface: "en0") == "Home 5G")
+        #expect(WiFiSSIDParser.systemProfiler(output, interface: "en1") == "Wrong Network")
+        #expect(WiFiSSIDParser.systemProfiler(output, interface: "en9") == nil)
     }
 
     @Test("Wi-Fi 失败后检查点保留，并能从断点继续")

@@ -654,17 +654,18 @@ extension BeanStore {
         let first = await run("/usr/sbin/networksetup", ["-getairportnetwork", dev]).1
         if let range = first.range(of: "Current Wi-Fi Network: ") ?? first.range(of: "Current AirPort Network: ") {
             let value = first[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty, !value.lowercased().contains("not associated") { return value }
+            if let ssid = WiFiIdentityPolicy.sanitizedSSID(value) { return ssid }
         }
         let summary = await run("/usr/sbin/ipconfig", ["getsummary", dev]).1
         for line in summary.components(separatedBy: "\n") where line.contains("SSID") {
             let parts = line.components(separatedBy: ":")
             if parts.count >= 2 {
                 let value = parts.dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !value.isEmpty { return value }
+                if let ssid = WiFiIdentityPolicy.sanitizedSSID(value) { return ssid }
             }
         }
-        return ""
+        let profile = await run("/usr/sbin/system_profiler", ["SPAirPortDataType"]).1
+        return WiFiSSIDParser.systemProfiler(profile, interface: dev) ?? ""
     }
 
     nonisolated static func reachable(_ router: String) async -> Bool {

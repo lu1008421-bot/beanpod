@@ -138,18 +138,65 @@ public struct WiFiNetworkIdentity: Equatable, Sendable {
 /// 恢复网络的判定：接口相同、SSID 相同（两边都读得到）、网关不冲突，并且网关可达。
 /// 只有网关相同不算成功；SSID 读不到也不宣称已恢复。
 public enum WiFiIdentityPolicy {
+    /// macOS 可能返回字面量 `<redacted>`；它不是网络身份，不能用于确认原网络。
+    public static func sanitizedSSID(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowercased = trimmed.lowercased()
+        guard !trimmed.isEmpty,
+              lowercased != "<redacted>",
+              !lowercased.contains("not associated"),
+              !lowercased.contains("未关联") else { return nil }
+        return trimmed
+    }
+
     public static func isSameNetwork(
         before: WiFiNetworkIdentity,
         after: WiFiNetworkIdentity,
         gatewayReachable: Bool
     ) -> Bool {
         guard gatewayReachable else { return false }
-        guard !before.ssid.isEmpty, !after.ssid.isEmpty else { return false }
+        guard let beforeSSID = sanitizedSSID(before.ssid),
+              let afterSSID = sanitizedSSID(after.ssid),
+              beforeSSID == afterSSID else { return false }
         guard before.interface == after.interface else { return false }
-        guard before.ssid == after.ssid else { return false }
         if !before.router.isEmpty, !after.router.isEmpty, before.router != after.router {
             return false
         }
         return true
+    }
+}
+
+/// `system_profiler SPAirPortDataType` 在 `networksetup` 和 `ipconfig` 都读不到
+/// 或只返回脱敏值时，仍可能给出当前 Wi‑Fi 名称。只解析指定接口的当前网络。
+public enum WiFiSSIDParser {
+    public static func systemProfiler(_ output: String, interface: String) -> String? {
+        let lines = output.components(separatedBy: .newlines)
+        guard let start = lines.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces) == "\(interface):"
+        }) else { return nil }
+        let interfaceIndent = indentation(lines[start])
+        var currentNetworkIndent: Int?
+
+        for line in lines[(start + 1)...] {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty { continue }
+            let indent = indentation(line)
+            if indent <= interfaceIndent { break }
+            if currentNetworkIndent == nil {
+                if text == "Current Network Information:" {
+                    currentNetworkIndent = indent
+                }
+                continue
+            }
+            if text == "Other Local Wi-Fi Networks:" { break }
+            if indent > currentNetworkIndent!, text.hasSuffix(":") {
+                return WiFiIdentityPolicy.sanitizedSSID(String(text.dropLast()))
+            }
+        }
+        return nil
+    }
+
+    private static func indentation(_ line: String) -> Int {
+        line.prefix { $0 == " " || $0 == "\t" }.count
     }
 }
