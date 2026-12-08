@@ -181,7 +181,10 @@ public enum WiFiSSIDParser {
             let text = line.trimmingCharacters(in: .whitespaces)
             if text.isEmpty { continue }
             let indent = indentation(line)
-            if indent <= interfaceIndent { break }
+            let heading = text.hasSuffix(":") ? String(text.dropLast()) : ""
+            let isNextInterface = indent == interfaceIndent && !heading.isEmpty
+                && heading.allSatisfy { $0.isLetter || $0.isNumber }
+            if isNextInterface || (indent < interfaceIndent && !heading.isEmpty) { break }
             if currentNetworkIndent == nil {
                 if text == "Current Network Information:" {
                     currentNetworkIndent = indent

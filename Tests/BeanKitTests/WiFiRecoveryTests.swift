@@ -106,11 +106,13 @@ struct WiFiRecoveryTests {
 
     @Test("系统报告回退只读取指定接口的当前 Wi‑Fi")
     func systemProfilerSSIDParser() {
+        let firmwareLine = "IO80211_driverkit-1585.70 \"IO80211_driverkit-1585.70\" Jul 10 2026 21:59:12"
         let output = """
         Wi-Fi:
               Interfaces:
                 en0:
                   Status: Connected
+                \(firmwareLine)
                   Current Network Information:
                     Home 5G:
                       PHY Mode: 802.11ax
@@ -125,6 +127,19 @@ struct WiFiRecoveryTests {
         #expect(WiFiSSIDParser.systemProfiler(output, interface: "en0") == "Home 5G")
         #expect(WiFiSSIDParser.systemProfiler(output, interface: "en1") == "Wrong Network")
         #expect(WiFiSSIDParser.systemProfiler(output, interface: "en9") == nil)
+
+        let redacted = """
+        Wi-Fi:
+              Interfaces:
+                en0:
+                  Current Network Information:
+                    <redacted>:
+                      PHY Mode: 802.11ax
+                  Other Local Wi-Fi Networks:
+                    Neighbor:
+                      PHY Mode: 802.11ax
+        """
+        #expect(WiFiSSIDParser.systemProfiler(redacted, interface: "en0") == nil)
     }
 
     @Test("Wi-Fi 失败后检查点保留，并能从断点继续")
