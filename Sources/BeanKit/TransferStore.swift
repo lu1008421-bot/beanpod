@@ -271,6 +271,31 @@ public final class TransferStore: @unchecked Sendable {
         }
     }
 
+    /// 设备身份从广播 MAC/系统 UUID 切换到序列号时，把同一批任务和断点目录迁到新身份下。
+    /// 目标目录已存在时保留两份现场，不覆盖已有断点。
+    @discardableResult
+    public func migrateDevice(from oldID: String, to newID: String, fileIDs: [UInt32]) -> Set<UInt32> {
+        guard oldID != newID else { return Set(fileIDs) }
+        return io.sync {
+            var migrated: Set<UInt32> = []
+            for fileID in Set(fileIDs) {
+                let oldDirectory = taskDirectory(deviceID: oldID, fileID: fileID)
+                let newDirectory = taskDirectory(deviceID: newID, fileID: fileID)
+                if fm.fileExists(atPath: oldDirectory.path) {
+                    guard !fm.fileExists(atPath: newDirectory.path) else { continue }
+                    do {
+                        try fm.moveItem(at: oldDirectory, to: newDirectory)
+                    } catch {
+                        continue
+                    }
+                }
+                rewriteCheckpointDeviceID(in: newDirectory, deviceID: newID)
+                migrated.insert(fileID)
+            }
+            return migrated
+        }
+    }
+
     // MARK: 路径
 
     public func taskDirectory(deviceID: String, fileID: UInt32) -> URL {
@@ -379,6 +404,11 @@ public final class TransferStore: @unchecked Sendable {
             try? fm.removeItem(at: previous)
             try fm.moveItem(at: url, to: previous)
         }
+        if !keepingPrevious, fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            fsyncDirectory(directory)
+            return
+        }
         try fm.moveItem(at: tmp, to: url)
         fsyncDirectory(directory)
     }
@@ -405,6 +435,17 @@ public final class TransferStore: @unchecked Sendable {
     private func readJSON<T: Decodable>(at url: URL) -> T? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? Self.decoder.decode(T.self, from: data)
+    }
+
+    private func rewriteCheckpointDeviceID(in directory: URL, deviceID: String) {
+        for name in ["checkpoint.json", "checkpoint.prev.json"] {
+            let url = directory.appendingPathComponent(name)
+            guard var checkpoint: TransferCheckpoint = readJSON(at: url),
+                  checkpoint.deviceID != deviceID else { continue }
+            checkpoint.deviceID = deviceID
+            guard let data = try? Self.encoder.encode(checkpoint) else { continue }
+            try? writeAtomically(data, to: url, keepingPrevious: false)
+        }
     }
 
     private func previousURL(for url: URL) -> URL {

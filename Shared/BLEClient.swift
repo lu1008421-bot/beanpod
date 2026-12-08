@@ -150,7 +150,11 @@ nonisolated final class BLEClient: NSObject, @unchecked Sendable, @preconcurrenc
 
     /// 上次连过的设备，蓝牙就绪后自动回连。
     private func reconnectLast() -> Bool {
-        guard UserDefaults.standard.string(forKey: Self.lastMACKey) != nil, central.state == .poweredOn, active == nil else { return false }
+        let defaults = UserDefaults.standard
+        guard DeviceIdentity.hasRememberedPeripheral(
+            mac: defaults.string(forKey: Self.lastMACKey),
+            uuid: defaults.string(forKey: Self.lastDeviceKey)
+        ), central.state == .poweredOn, active == nil else { return false }
         awaiting = true
         found.removeAll()
         central.scanForPeripherals(withServices: nil, options: nil)
@@ -166,7 +170,13 @@ nonisolated final class BLEClient: NSObject, @unchecked Sendable, @preconcurrenc
         }
     }
 
-    var hasRememberedDevice: Bool { UserDefaults.standard.string(forKey: Self.lastMACKey) != nil }
+    var hasRememberedDevice: Bool {
+        let defaults = UserDefaults.standard
+        return DeviceIdentity.hasRememberedPeripheral(
+            mac: defaults.string(forKey: Self.lastMACKey),
+            uuid: defaults.string(forKey: Self.lastDeviceKey)
+        )
+    }
 
     /// 稳定设备标识：优先用广播里的 MAC，其次系统给的外设标识。只用于给断点任务分组。
     var stableDeviceKey: String? {

@@ -90,6 +90,36 @@ private func checkpoint(_ store: TransferStore, _ transfer: FileTransfer, from s
     #expect(waiting.isResumable)
 }
 
+@Test func transferIdentityPrefersNormalizedSerialAndRemembersEitherBLEKey() {
+    let serialID = DeviceIdentity.transferID(serial: " ABC123 ", legacyKey: "MAC-1")
+    #expect(serialID == DeviceIdentity.transferID(serial: "abc123", legacyKey: "MAC-2"))
+    #expect(serialID != DeviceIdentity.transferID(serial: nil, legacyKey: "MAC-1"))
+    #expect(DeviceIdentity.transferID(serial: " ", legacyKey: "MAC-1")
+            == DeviceIdentity.hash("MAC-1"))
+    #expect(DeviceIdentity.hasRememberedPeripheral(mac: "AA:BB", uuid: nil))
+    #expect(DeviceIdentity.hasRememberedPeripheral(mac: nil, uuid: "UUID"))
+    #expect(!DeviceIdentity.hasRememberedPeripheral(mac: nil, uuid: " "))
+}
+
+@Test func deviceMigrationMovesCheckpointAndRewritesItsIdentity() async throws {
+    let (store, root) = try makeStore()
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try await store.writeCheckpoint(CheckpointUpdate(
+        deviceID: "old-device", fileID: 42, expectedBytes: 320, expectedSlices: 2,
+        durationMs: 2000, createdAt: .now, startOffset: 0, contiguousSlices: 1,
+        newBytes: Data(repeating: 7, count: Slice.dataSize), marks: [0]
+    ))
+
+    let migrated = store.migrateDevice(from: "old-device", to: "serial-device", fileIDs: [42])
+    #expect(migrated == [42])
+    #expect(store.partialByteCount(deviceID: "old-device", fileID: 42) == 0)
+    let loaded = await store.load(deviceID: "serial-device", fileID: 42)
+    #expect(loaded?.checkpoint.deviceID == "serial-device")
+    #expect(loaded?.checkpoint.contiguousSlices == 1)
+    #expect(loaded?.checkpoint.marks == [0])
+    #expect(loaded?.data.count == Slice.dataSize)
+}
+
 // MARK: - 检查点
 
 @Test func checkpointAppendsOnlyToTheCommittedRange() async throws {

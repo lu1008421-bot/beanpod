@@ -7,6 +7,22 @@ public enum DeviceIdentity {
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
+
+    public static func transferID(serial: String?, legacyKey: String?) -> String {
+        if let serial {
+            let normalized = serial.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty { return hash("serial:\(normalized)") }
+        }
+        if let legacyKey, !legacyKey.isEmpty { return hash(legacyKey) }
+        return hash("unknown-device")
+    }
+
+    public static func hasRememberedPeripheral(mac: String?, uuid: String?) -> Bool {
+        [mac, uuid].contains { value in
+            guard let value else { return false }
+            return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 }
 
 /// 重试只统计「连续没有新有效片」的次数；一旦有新片就归零。

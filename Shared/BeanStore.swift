@@ -112,6 +112,7 @@ final class BeanStore {
     }
     @ObservationIgnored var scratchTried: Set<UInt32> = []
     var info: DeviceInfo?
+    @ObservationIgnored private var rememberedDeviceSerial = UserDefaults.standard.string(forKey: "lastDeviceSerial")
     /// 最近一次收到设备信息包的时刻；快传前用它判断电量查询是否真的回了。
     @ObservationIgnored var deviceInfoAt: Date?
     var encryptionReady = false
@@ -700,10 +701,14 @@ final class BeanStore {
         deviceName = device.name
         ble.connect(device.id)
     }
-    func disconnect(forget: Bool = true) {
+    func disconnect(forget: Bool = false) {
         cancelTransferSessionReset()
         autoConnectAllowed = false
         ble.disconnect(forget: forget)
+        if forget {
+            rememberedDeviceSerial = nil
+            UserDefaults.standard.removeObject(forKey: "lastDeviceSerial")
+        }
     }
     var waitingForKnownDevice: Bool { link == .connecting && ble.hasRememberedDevice }
 
@@ -1002,8 +1007,17 @@ final class BeanStore {
             if let parsed = DeviceInfo(packet: p) {
                 let wasInCase = info?.micCharging
                 let wasRecording = info?.recording == true
+                let hadSerialIdentity = rememberedDeviceSerial?.isEmpty == false
+                let previousIdentity = deviceIdentity
                 info = parsed
                 deviceInfoAt = .now
+                if !parsed.serial.isEmpty {
+                    rememberedDeviceSerial = parsed.serial
+                    UserDefaults.standard.set(parsed.serial, forKey: "lastDeviceSerial")
+                    if !hadSerialIdentity, job == nil {
+                        migrateTransferIdentity(from: previousIdentity)
+                    }
+                }
                 caseChanged(from: wasInCase, to: parsed.micCharging)
                 // 它刚才在录、现在停了，而且不是豆仓让它停的（豆仓点暂停或结束时会先把状态改掉，走不到这里）：
                 // 是在录音豆上按的键。让实时出字把最后一句收掉，再重新列一遍，该同步的拉下来
@@ -1613,7 +1627,23 @@ final class BeanStore {
     // MARK: 断点与队列
 
     var deviceIdentity: String {
-        DeviceIdentity.hash(ble.stableDeviceKey ?? "unknown-device")
+        DeviceIdentity.transferID(serial: info?.serial ?? rememberedDeviceSerial,
+                                  legacyKey: ble.stableDeviceKey)
+    }
+
+    private func migrateTransferIdentity(from oldID: String) {
+        let newID = deviceIdentity
+        guard oldID != newID else { return }
+        let fileIDs = persistedTasks.filter { $0.deviceID == oldID }.map(\.fileID)
+        guard !fileIDs.isEmpty else { return }
+        let migrated = transferStore.migrateDevice(from: oldID, to: newID, fileIDs: fileIDs)
+        guard !migrated.isEmpty else { return }
+        for index in persistedTasks.indices where persistedTasks[index].deviceID == oldID
+            && migrated.contains(persistedTasks[index].fileID) {
+            persistedTasks[index].deviceID = newID
+        }
+        savePersistedTasks()
+        addLog("传输设备身份已统一：迁移 \(migrated.count) 条任务及断点")
     }
 
     private func record(for id: UInt32) -> TransferTaskRecord? {
