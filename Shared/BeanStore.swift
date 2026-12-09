@@ -701,7 +701,7 @@ final class BeanStore {
         deviceName = device.name
         ble.connect(device.id)
     }
-    func disconnect(forget: Bool = false) {
+    func disconnect(forget: Bool = true) {
         cancelTransferSessionReset()
         autoConnectAllowed = false
         ble.disconnect(forget: forget)
@@ -1607,7 +1607,7 @@ final class BeanStore {
 
     private static func message(for failure: TransferFailure) -> String? {
         switch failure {
-        case .fileHeadMismatch(let expected, let got):
+        case .fileHeadMismatch(_, let got):
             String(localized: "设备回的文件不是这一条（回的是 \(got)）。为避免把别的录音拼进来，这次先停下，请重试。")
         case .fileHeadRejected(let code):
             String(localized: "录音豆没打开这条录音（错误码 \(code)）。它可能还在录、已经被别的设备同步走或读不了，刷新列表后再试。")

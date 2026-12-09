@@ -151,6 +151,7 @@ struct TransferRetryTests {
         #expect(text.contains("dataRoot.appendingPathComponent(\"Recordings\""))
         // 完成后释放上一条管线的缓冲
         #expect(text.contains("self.lastPipeline = nil"))
+        #expect(text.contains("func disconnect(forget: Bool = true)"))
     }
 
     @Test("Wi‑Fi 快传声明本地网络用途")
