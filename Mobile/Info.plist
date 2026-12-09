@@ -31,6 +31,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>需要蓝牙来连接你的录音豆。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>需要访问本地网络，连接录音豆的 Wi‑Fi 热点并下载录音。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>录音豆没连上时，用这台 iPhone 的麦克风录音。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

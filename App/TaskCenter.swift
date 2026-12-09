@@ -288,6 +288,12 @@ struct TaskCenterView: View {
         }
         .padding(12)
         .background(Theme.warm100.opacity(0.55), in: .rect(cornerRadius: Theme.Radius.card))
+        .contextMenu {
+            if task.kind == .bluetooth, let id = task.recordingID {
+                Button("暂停并保留断点") { store.pauseDownload(id) }
+                Button("放弃下载并清理临时片段", role: .destructive) { store.abandonTransfer(id) }
+            }
+        }
     }
 
     private func failureRow(_ failure: TaskFailure) -> some View {
@@ -312,6 +318,11 @@ struct TaskCenterView: View {
         }
         .padding(12)
         .background(Theme.warm100.opacity(0.35), in: .rect(cornerRadius: Theme.Radius.card))
+        .contextMenu {
+            if failure.kind == .download, let id = failure.recordingID {
+                Button("放弃下载并清理临时片段", role: .destructive) { store.abandonTransfer(id) }
+            }
+        }
     }
 
     private func reveal(_ task: ActiveTask) {

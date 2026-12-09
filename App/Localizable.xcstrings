@@ -7698,16 +7698,6 @@
         }
       }
     },
-    "快传时这台 Mac 会离开现在的 Wi‑Fi、连到录音豆上，大约一分钟上不了网，传完自动连回来。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "During fast transfer this Mac leaves its current Wi‑Fi and joins the bean, so it's offline for about a minute. It reconnects automatically when the transfer is done."
-          }
-        }
-      }
-    },
     "快好了，比平时久一点": {
       "localizations": {
         "en": {
@@ -10704,16 +10694,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Installing llama.cpp with Homebrew. Takes about 1 minute; it'll be detected automatically when done."
-          }
-        }
-      }
-    },
-    "正在用 Wi‑Fi 把录音搬回来，这一分钟电脑上不了网，马上就好。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bringing recordings back over Wi‑Fi. The Mac is offline for this minute; almost done."
           }
         }
       }
@@ -16534,16 +16514,106 @@
         }
       }
     },
-  "返回人物（⌘⌥[）": {
-    "localizations": {
-      "en": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "Back to person (⌘⌥[)"
+    "返回人物（⌘⌥[）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to person (⌘⌥[)"
+          }
+        }
+      }
+    },
+    "快传时这台 Mac 会离开现在的 Wi‑Fi、连到录音豆上；传输期间可能没有网络，传完或失败后会尝试连回原来的 Wi‑Fi。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "During fast transfer this Mac leaves its current Wi‑Fi and joins the bean. The Mac may have no network during the transfer; it will try to reconnect to the original Wi‑Fi when the transfer finishes or fails."
+          }
+        }
+      }
+    },
+    "正在用 Wi‑Fi 把录音搬回来；传输期间这台 Mac 会离开原来的 Wi‑Fi。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bringing recordings back over Wi‑Fi. The Mac leaves its original Wi‑Fi during the transfer."
+          }
+        }
+      }
+    },
+    "正在连到录音豆的 Wi‑Fi…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting to the bean's Wi‑Fi…"
+          }
+        }
+      }
+    },
+    "已连上录音豆，正在建立快传连接…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected to the bean. Opening the fast-transfer connection…"
+          }
+        }
+      }
+    },
+    "正在校验并保存录音…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying and saving the recording…"
+          }
+        }
+      }
+    },
+    "正在恢复原来的 Wi‑Fi…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restoring the original Wi‑Fi…"
+          }
+        }
+      }
+    },
+    "正在清理并恢复蓝牙…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleaning up and restoring Bluetooth…"
+          }
+        }
+      }
+    },
+    "停止": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
+          }
+        }
+      }
+    },
+    "系统未允许访问本地网络，请在「系统设置 → 隐私与安全性 → 本地网络」中允许「豆仓」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS blocked local network access. Allow BeanPod in System Settings → Privacy & Security → Local Network."
+          }
         }
       }
     }
-  }
   },
   "version": "1.0"
 }

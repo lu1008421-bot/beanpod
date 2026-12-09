@@ -134,7 +134,17 @@ extension BeanStore {
         if let style { pendingNoteStyles[id] = style }
         stages[id] = .queued
         workQueue.append(id)
-        guard worker == nil else { return }
+        if hasActiveTransfer {
+            addLog("下载进行中：转写先排队，等下载完成再开始 \(id)")
+            return
+        }
+        startProcessingWorker()
+    }
+
+    /// 传输优先：下载/保存期间不启动新的转写任务，避免和接收抢 CPU/磁盘；
+    /// 用户手动排队的任务仍在 workQueue 里，下载结束立即继续。
+    private func startProcessingWorker() {
+        guard worker == nil, !workQueue.isEmpty, !hasActiveTransfer else { return }
         worker = Task { [weak self] in
             while let self {
                 while !self.workQueue.isEmpty {
@@ -157,6 +167,11 @@ extension BeanStore {
                 if self.workQueue.isEmpty { self.worker = nil; return }
             }
         }
+    }
+
+    /// 下载队列清空后由 BeanStore 调用，接着做被让路的转写。
+    func pumpProcessingIfIdle() {
+        startProcessingWorker()
     }
 
     /// 为单条录音切换笔记风格并重新整理；风格写入 noteStyle，下次打开沿用。

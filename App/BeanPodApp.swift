@@ -107,6 +107,10 @@ struct BeanPodApp: App {
                 Divider()
                 Button("用 Wi‑Fi 快传还没下载的录音…") { nav.confirmWiFiSync = true }
                     .disabled(!store.canWiFiSync)
+                if BeanPodPaths.isQA, let c = chosen, c.onDevice, !c.downloaded {
+                    Button("用 Wi‑Fi 快传选中的录音…") { store.startWiFiSync(ids: [c.id]) }
+                        .disabled(!store.canWiFiSync)
+                }
             }
             CommandMenu("回听") {
                 let current = nav.selection ?? store.playingID
