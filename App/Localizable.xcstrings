@@ -16603,6 +16603,16 @@
           }
         }
       }
+    },
+    "系统未允许访问本地网络，请在「系统设置 → 隐私与安全性 → 本地网络」中允许「豆仓」": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS blocked local network access. Allow BeanPod in System Settings → Privacy & Security → Local Network."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

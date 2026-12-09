@@ -130,7 +130,7 @@ extension BeanStore {
         let ssid = "WiFi-\(ms)", password = "\(ms)"
         wifiReply = nil
         send(Command.wifiConfig(ssid: ssid, password: password))
-        note("开始：\(ids.count) 条，接口 \(dev)，当前网络 \(before.ssid)")
+        note("开始：\(ids.count) 条，接口 \(dev)，当前网络哈希 \(DeviceIdentity.hash(before.ssid))")
         var waited = 0.0
         while wifiReply == nil, waited < 15, link == .ready, !wifiCancelRequested {
             try? await Task.sleep(for: .milliseconds(100)); waited += 0.1
@@ -207,6 +207,7 @@ extension BeanStore {
         wifiCancelRequested = false
         resumeBLEAfterWiFi()
         endTransferActivity()
+        pumpProcessingIfIdle()
         let seconds = Int(Date.now.timeIntervalSince(started))
         note("结束：存下 \(stored.count) / \(ids.count) 条，全程 \(seconds) 秒，\(restored ? "已核对并连回原来的 Wi‑Fi" : "没能确认连回原来的 Wi‑Fi")\(failure.map { "，\($0)" } ?? "")")
 
@@ -687,6 +688,11 @@ nonisolated final class WiFiSocket: WiFiSocketTransport, @unchecked Sendable {
     private var idleLimit: Double = 0
     private var timer: DispatchSourceTimer?
     private var answered = false
+    private var waitingState: WiFiConnectWaitingState = .none
+
+    private func recordWaiting(_ next: WiFiConnectWaitingState) {
+        waitingState.record(next)
+    }
 
     /// 下一条消息。连接断了之后，每次都立刻返回「断了」。
     func next() async -> Event {
@@ -727,10 +733,16 @@ nonisolated final class WiFiSocket: WiFiSocketTransport, @unchecked Sendable {
         return await withCheckedContinuation { (k: CheckedContinuation<String?, Never>) in
             queue.async {
                 self.conn = c
+                self.waitingState = .none
                 let answer: (String?) -> Void = { r in
                     guard !self.answered else { return }
                     self.answered = true
                     k.resume(returning: r)
+                }
+                c.pathUpdateHandler = { [weak self] path in
+                    if path.status == .unsatisfied, path.unsatisfiedReason == .localNetworkDenied {
+                        self?.recordWaiting(.localNetworkDenied)
+                    }
                 }
                 c.stateUpdateHandler = { state in
                     switch state {
@@ -738,6 +750,19 @@ nonisolated final class WiFiSocket: WiFiSocketTransport, @unchecked Sendable {
                         self.lastActivity = .now
                         answer(nil)
                         self.receive(c)
+                    case .waiting(let e):
+                        let pathDenied = c.currentPath?.unsatisfiedReason == .localNetworkDenied
+                        let posixDenied: Bool
+                        if case .posix(let code) = e, code == .EPERM {
+                            posixDenied = true
+                        } else {
+                            posixDenied = false
+                        }
+                        self.recordWaiting(WiFiConnectWaitingState.classify(
+                            isLocalNetworkDenied: pathDenied,
+                            isPOSIXPermissionDenied: posixDenied,
+                            errorDescription: e.localizedDescription
+                        ))
                     case .failed(let e):
                         answer(e.localizedDescription)
                         self.push(.closed(e.localizedDescription))
@@ -748,7 +773,13 @@ nonisolated final class WiFiSocket: WiFiSocketTransport, @unchecked Sendable {
                     }
                 }
                 c.start(queue: self.queue)
-                self.queue.asyncAfter(deadline: .now() + timeout) { answer(String(localized: "\(Int(timeout)) 秒没连上")) }
+                self.queue.asyncAfter(deadline: .now() + timeout) {
+                    let reason = self.waitingState.timeoutReason(
+                        localNetworkDeniedMessage: String(localized: "系统未允许访问本地网络，请在「系统设置 → 隐私与安全性 → 本地网络」中允许「豆仓」"),
+                        fallbackTimeoutMessage: String(localized: "\(Int(timeout)) 秒没连上")
+                    )
+                    answer(reason)
+                }
             }
         }
     }

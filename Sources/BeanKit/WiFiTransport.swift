@@ -201,3 +201,47 @@ public enum WiFiPullRequest {
         Command.wifiPullText(fileID, offset: CrossChannelPlan(contiguousSlices: contiguousSlices).offsetUnits)
     }
 }
+
+/// Wi‑Fi 建链期间 `.waiting` 状态的分类，把“系统拦截本地网络权限”从普通超时里区分出来。
+public enum WiFiConnectWaitingState: Sendable, Equatable {
+    case none
+    case localNetworkDenied
+    case waiting(String)
+
+    public static func classify(
+        isLocalNetworkDenied: Bool,
+        isPOSIXPermissionDenied: Bool = false,
+        errorDescription: String? = nil
+    ) -> WiFiConnectWaitingState {
+        if isLocalNetworkDenied || isPOSIXPermissionDenied {
+            return .localNetworkDenied
+        }
+        if let desc = errorDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+            if desc.localizedCaseInsensitiveContains("local network") || desc.contains("本地网络") {
+                return .localNetworkDenied
+            }
+            return .waiting(desc)
+        }
+        return .none
+    }
+
+    /// `.localNetworkDenied` 优先级最高，不被后续通用 waiting 覆盖。
+    public mutating func record(_ next: WiFiConnectWaitingState) {
+        guard self != .localNetworkDenied, next != .none else { return }
+        self = next
+    }
+
+    public func timeoutReason(
+        localNetworkDeniedMessage: String,
+        fallbackTimeoutMessage: String
+    ) -> String {
+        switch self {
+        case .localNetworkDenied:
+            return localNetworkDeniedMessage
+        case .waiting(let detail):
+            return "\(fallbackTimeoutMessage)（\(detail)）"
+        case .none:
+            return fallbackTimeoutMessage
+        }
+    }
+}

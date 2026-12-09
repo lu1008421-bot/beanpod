@@ -462,4 +462,103 @@ struct WiFiTransportTests {
                                          createdAt: .now, queueIndex: 2, state: .sourceChanged, reason: "overlapMismatch")
         #expect(!missing.isResumable && !changed.isResumable)
     }
+
+    @Test("waiting 状态识别本地网络拒绝，且高优先级不被后续通用 waiting 覆盖")
+    func waitingStateClassifiesLocalNetworkDenialAndPreservesPriority() {
+        #expect(WiFiConnectWaitingState.classify(isLocalNetworkDenied: true) == .localNetworkDenied)
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: true,
+            errorDescription: "Network is down"
+        ) == .localNetworkDenied)
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: false,
+            isPOSIXPermissionDenied: true
+        ) == .localNetworkDenied)
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: false,
+            isPOSIXPermissionDenied: true,
+            errorDescription: "Operation not permitted"
+        ) == .localNetworkDenied)
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: false,
+            errorDescription: "Local Network permission denied"
+        ) == .localNetworkDenied)
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: false,
+            errorDescription: "未允许访问本地网络"
+        ) == .localNetworkDenied)
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: false,
+            errorDescription: "  Network is down  "
+        ) == .waiting("Network is down"))
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: false,
+            errorDescription: "   \n "
+        ) == .none)
+        #expect(WiFiConnectWaitingState.classify(
+            isLocalNetworkDenied: false,
+            errorDescription: nil
+        ) == .none)
+
+        var state: WiFiConnectWaitingState = .none
+        state.record(.waiting("DNS lookup"))
+        #expect(state == .waiting("DNS lookup"))
+        state.record(.none)
+        #expect(state == .waiting("DNS lookup"))
+        state.record(.waiting("Network is unreachable"))
+        #expect(state == .waiting("Network is unreachable"))
+        state.record(.localNetworkDenied)
+        #expect(state == .localNetworkDenied)
+        state.record(.waiting("Connection timed out"))
+        #expect(state == .localNetworkDenied)
+        state.record(.none)
+        #expect(state == .localNetworkDenied)
+
+        let deniedMessage = "系统未允许访问本地网络，请在「系统设置 → 隐私与安全性 → 本地网络」中允许「豆仓」"
+        let fallbackMessage = "4 秒没连上"
+        #expect(WiFiConnectWaitingState.localNetworkDenied.timeoutReason(
+            localNetworkDeniedMessage: deniedMessage,
+            fallbackTimeoutMessage: fallbackMessage
+        ) == deniedMessage)
+        #expect(WiFiConnectWaitingState.waiting("Network is down").timeoutReason(
+            localNetworkDeniedMessage: deniedMessage,
+            fallbackTimeoutMessage: fallbackMessage
+        ) == "4 秒没连上（Network is down）")
+        #expect(WiFiConnectWaitingState.none.timeoutReason(
+            localNetworkDeniedMessage: deniedMessage,
+            fallbackTimeoutMessage: fallbackMessage
+        ) == fallbackMessage)
+    }
+
+    @Test("WiFiSocket 监听 pathUpdateHandler 与 .waiting 本地网络拒绝，且包含中英文提示词条")
+    func wifiSocketHandlesWaitingLocalNetworkDenial() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let wifiSync = try String(contentsOf: root.appendingPathComponent("App/WiFiSync.swift"), encoding: .utf8)
+        let xcstringsURL = root.appendingPathComponent("App/Localizable.xcstrings")
+        let xcstrings = try String(contentsOf: xcstringsURL, encoding: .utf8)
+
+        #expect(wifiSync.contains("pathUpdateHandler"))
+        #expect(wifiSync.contains("case .waiting(let e):"))
+        #expect(wifiSync.contains(".localNetworkDenied"))
+        #expect(wifiSync.contains("waitingState.timeoutReason"))
+        #expect(!wifiSync.contains("当前网络 \\(before.ssid)"))
+        #expect(wifiSync.contains("DeviceIdentity.hash(before.ssid)"))
+
+        let zh = "系统未允许访问本地网络，请在「系统设置 → 隐私与安全性 → 本地网络」中允许「豆仓」"
+        let en = "macOS blocked local network access. Allow BeanPod in System Settings → Privacy & Security → Local Network."
+        #expect(wifiSync.contains(zh))
+        #expect(xcstrings.contains(zh))
+        #expect(xcstrings.contains(en))
+
+        let data = try Data(contentsOf: xcstringsURL)
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let strings = try #require(json["strings"] as? [String: Any])
+        let entry = try #require(strings[zh] as? [String: Any])
+        let localizations = try #require(entry["localizations"] as? [String: Any])
+        let enEntry = try #require(localizations["en"] as? [String: Any])
+        let stringUnit = try #require(enEntry["stringUnit"] as? [String: Any])
+        #expect(stringUnit["state"] as? String == "translated")
+        #expect(stringUnit["value"] as? String == en)
+    }
 }
